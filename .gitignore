@@ -1,16 +1,29 @@
 # Python
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
 venv/
 .venv/
 
-# Environment and Secret Files (Strictly Ignored)
+# Testing & Coverage Caches
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.mypy_cache/
+.ruff_cache/
+
+# Environment and Secret Files
 .env
 .env.*
 !.env.example
 *.env
 *.key
 *.pem
+*.crt
+*.p12
+*.pfx
 *.secret
 *credential*
 *.token
@@ -18,15 +31,17 @@ venv/
 # Jupyter
 .ipynb_checkpoints/
 
-# Data & Exports
+# Data & Temporary Exports
 data/*.csv
 *.csv.tmp
 temp_exports/
+insightforge_clean_exports/
 
 # React / Frontend
 node_modules/
 dist/
 dist-ssr/
+*.local
 
 # IDE
 .vscode/

@@ -1,4 +1,5 @@
 
+import json
 import pandas as pd
 import pytest
 
@@ -384,6 +385,8 @@ def test_analyze_dataset_fails_gracefully_when_visualization_fails(
 
 def test_analyze_dataset_valid_figure(monkeypatch, sample_df):
     figure_data = {"data": [{"x": ["Delhi", "Mumbai"], "y": [500, 800]}], "layout": {}}
+    captured_calls = []
+
     def fake_run_manager(*args, **kwargs):
         return {
             "tool_results": [{
@@ -402,17 +405,48 @@ def test_analyze_dataset_valid_figure(monkeypatch, sample_df):
             "conversation_history": []
         }
 
+    class MockOllamaResponse:
+        status_code = 200
+        is_redirect = False
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps({
+                        "summary": "Generated a bar chart of Sales by City.",
+                        "key_findings": ["The bar chart compares Sales across Delhi and Mumbai."]
+                    })
+                }
+            }
+
+    def fake_post(url, json=None, **kwargs):
+        captured_calls.append({"url": url, "json": json, **kwargs})
+        return MockOllamaResponse()
+
     monkeypatch.setattr("app.agent.run_manager", fake_run_manager)
+    monkeypatch.setattr("requests.post", fake_post)
 
     response = analyze_dataset(
         sample_df,
         "Create a bar chart showing Sales by City."
     )
 
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["url"].endswith("/api/chat")
+    assert captured_calls[0]["allow_redirects"] is False
+    assert captured_calls[0]["json"]["format"] == "json"
+
     assert response["selected_tool"] == "visualize_data"
     # Preserves valid figures in tool_results / results for the frontend
     assert response["results"]["figure"] == figure_data
     assert response["tool_results"][0]["results"]["figure"] == figure_data
+    assert response["summary"] == "Generated a bar chart of Sales by City."
+    assert response["key_findings"] == ["The bar chart compares Sales across Delhi and Mumbai."]
+    assert response["stop_reason"] == "completed"
 
 
 def test_analyze_dataset_missing_figure_raises(monkeypatch, sample_df):
@@ -526,6 +560,8 @@ def test_analyze_dataset_ordinary_aggregation_unaffected(monkeypatch, sample_df)
 
 def test_analyze_dataset_compound_request(monkeypatch, sample_df):
     figure_data = {"data": [{"x": ["Delhi", "Mumbai"], "y": [600, 800]}], "layout": {}}
+    captured_calls = []
+
     def fake_run_manager(*args, **kwargs):
         return {
             "tool_results": [
@@ -552,17 +588,49 @@ def test_analyze_dataset_compound_request(monkeypatch, sample_df):
             "conversation_history": []
         }
 
+    class MockOllamaResponse:
+        status_code = 200
+        is_redirect = False
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps({
+                        "summary": "Calculated average Sales by City and generated a bar chart.",
+                        "key_findings": ["A bar chart of average Sales by City was generated."]
+                    })
+                }
+            }
+
+    def fake_post(url, json=None, **kwargs):
+        captured_calls.append({"url": url, "json": json, **kwargs})
+        return MockOllamaResponse()
+
     monkeypatch.setattr("app.agent.run_manager", fake_run_manager)
+    monkeypatch.setattr("requests.post", fake_post)
 
     response = analyze_dataset(
         sample_df,
         "Calculate average Profit by Category and create a bar chart."
     )
 
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["url"].endswith("/api/chat")
+    assert captured_calls[0]["allow_redirects"] is False
+    assert captured_calls[0]["json"]["format"] == "json"
+
     assert len(response["tool_results"]) == 2
     assert response["tool_results"][0]["tool"] == "aggregate_data"
     assert response["tool_results"][1]["tool"] == "visualize_data"
     assert response["tool_results"][1]["results"]["figure"] == figure_data
+    assert response["summary"] == "Calculated average Sales by City and generated a bar chart."
+    # Preserves both the LLM explanation and deterministic aggregation findings
+    assert any("bar chart" in finding.lower() for finding in response["key_findings"])
+    assert any("Mumbai" in finding for finding in response["key_findings"])
     assert response["stop_reason"] == "completed"
 
 
