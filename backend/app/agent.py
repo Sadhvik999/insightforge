@@ -6,7 +6,8 @@ from app.tools import (
     get_column_info,
     get_dataset_summary,
     filter_data,
-    aggregate_data
+    aggregate_data,
+    calculate_percentage
 )
 
 from app.analyzer import correlation_analysis
@@ -14,10 +15,11 @@ from app.visualizer import create_visualization
 from app.manager import (
     run_manager,
     is_visualization_query,
-    has_valid_visualization
+    has_valid_visualization,
+    _build_dataset_schema
 )
 from app.response_generator import generate_multi_analysis_response
-from app.llm_client import chat_completion
+from app.llm_client import chat_completion, scrub_secrets
 
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
@@ -31,14 +33,44 @@ MODEL_NAME = "qwen2.5:1.5b"
 def create_tools(df):
     """Create available AI tools based on dataset columns."""
 
-    all_columns = df.columns.tolist()
-
-    numerical_columns = df.select_dtypes(
-        include="number"
-    ).columns.tolist()
+    schema = _build_dataset_schema(df)
+    all_columns = schema["columns"]
+    numerical_columns = schema["numerical_columns"]
+    grouping_columns = schema["grouping_columns"]
+    identifier_columns = schema["identifier_columns"]
+    category_values = schema["category_values"]
 
     if not all_columns:
         raise ValueError("Dataset has no columns.")
+
+    ordered_group_enum = (
+        grouping_columns
+        + [c for c in all_columns if c not in grouping_columns and c not in identifier_columns]
+        + identifier_columns
+    )
+    numeric_hint = (
+        f" Numerical columns: {', '.join(numerical_columns)}."
+        if numerical_columns
+        else " This dataset has no numerical columns."
+    )
+    ordered_cat_parts = []
+    if grouping_columns:
+        ordered_cat_parts.append(
+            f"Preferred grouping columns: {', '.join(grouping_columns)}."
+        )
+    if category_values:
+        samples_text = "; ".join(
+            f"{col}=[{', '.join(vals)}]"
+            for col, vals in category_values.items()
+            if vals
+        )
+        if samples_text:
+            ordered_cat_parts.append(f"Example values: {samples_text}.")
+    if identifier_columns:
+        ordered_cat_parts.append(
+            f"Identifier columns (use only if the user explicitly asks by ID): {', '.join(identifier_columns)}."
+        )
+    category_hint = (" " + " ".join(ordered_cat_parts)) if ordered_cat_parts else ""
 
     tools = [
         {
@@ -110,7 +142,12 @@ def create_tools(df):
                     "properties": {
                         "target_column": {
                             "type": "string",
-                            "description": "The numerical column to aggregate (e.g. Sales, Profit).",
+                            "description": (
+                                "The column to aggregate. Must be numerical for mean, sum, min, and max "
+                                "(count works on any column). Never put a grouping/category column here "
+                                "for numeric aggregations."
+                                + numeric_hint
+                            ),
                             "enum": all_columns
                         },
                         "operation": {
@@ -122,13 +159,66 @@ def create_tools(df):
                         },
                         "group_column": {
                             "type": "string",
-                            "description": "Optional category column to group by (e.g. Region, Category). Omit when calculating overall dataset totals or averages.",
-                            "enum": all_columns
+                            "description": (
+                                "Optional category column to group by (for grouped totals, averages, or "
+                                "highest/lowest comparisons across categories). Omit when calculating "
+                                "overall dataset totals or averages."
+                                + category_hint
+                            ),
+                            "enum": ordered_group_enum
                         }
                     },
                     "required": [
                         "target_column", "operation"
                     ]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "calculate_percentage",
+                "description": (
+                    "Calculate a group's percentage share of the overall total "
+                    "(group total divided by overall total, multiplied by 100). "
+                    "Use this for percentage, proportion, or share-of-total questions, "
+                    "including follow-ups referencing a previous grouped result."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "group_column": {
+                            "type": "string",
+                            "description": (
+                                "The categorical column defining the groups."
+                                + category_hint
+                            ),
+                            "enum": ordered_group_enum
+                        },
+                        "target_column": {
+                            "type": "string",
+                            "description": (
+                                "The column whose total or count is measured. "
+                                "Must be numerical for 'sum' ('count' works on any column)."
+                                + numeric_hint
+                            ),
+                            "enum": all_columns
+                        },
+                        "operation": {
+                            "type": "string",
+                            "description": "Additive operation used for the share calculation (defaults to 'sum').",
+                            "enum": ["sum", "count"]
+                        },
+                        "group_value": {
+                            "type": ["string", "null"],
+                            "description": (
+                                "Specific category or group value mentioned by the user "
+                                "(must match a value in group_column). Omit only when asking "
+                                "for percentages across all groups."
+                            )
+                        }
+                    },
+                    "required": ["group_column", "target_column"]
                 }
             }
         },
@@ -252,7 +342,7 @@ def ask_qwen(df, question, tools):
         )
     except Exception as e:
         raise RuntimeError(
-            f"Could not communicate with Ollama: {e}"
+            f"Could not communicate with Ollama: {scrub_secrets(str(e))}"
         )
 
 
@@ -337,6 +427,35 @@ def execute_tool(df, tool_call):
             group_column=group_column,
             target_column=target_column,
             operation=operation
+        )
+
+        return result_df.to_dict(orient="records")
+
+    elif function_name == "calculate_percentage":
+
+        group_column = arguments.get("group_column")
+        target_column = arguments.get("target_column")
+        operation = arguments.get("operation") or "sum"
+        group_value = arguments.get("group_value")
+
+        if group_column not in df.columns:
+            raise ValueError("Invalid group column.")
+
+        if target_column not in df.columns:
+            raise ValueError("Invalid target column.")
+
+        if operation not in ["sum", "count"]:
+            raise ValueError("Invalid percentage operation.")
+
+        if group_value is not None and not isinstance(group_value, (str, int, float)):
+            raise ValueError("Invalid group value.")
+
+        result_df = calculate_percentage(
+            df,
+            group_column=group_column,
+            target_column=target_column,
+            operation=operation,
+            group_value=group_value
         )
 
         return result_df.to_dict(orient="records")

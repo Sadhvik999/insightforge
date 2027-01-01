@@ -1847,3 +1847,350 @@ def test_manager_executes_multiple_aggregations(monkeypatch, sample_df):
     assert len(result["tool_results"]) == 2
     assert result["stop_reason"] == "completed"
     assert result["final_message"] == "Total sales and profit computed."
+
+
+def test_manager_includes_dynamic_dataset_schema_in_system_message(monkeypatch):
+    df = pd.DataFrame({
+        "product_category": ["Apparel", "Electronics"],
+        "order_amount": [270.75, 2048.5],
+        "units_sold": [5, 12]
+    })
+    captured_messages = []
+
+    def fake_ask_manager(messages, tools):
+        captured_messages.append(messages)
+        return make_message(content="OK")
+
+    monkeypatch.setattr("app.manager.ask_manager", fake_ask_manager)
+
+    run_manager(df, "Hello", [], fake_executor)
+
+    system_content = captured_messages[0][0]["content"]
+    assert "Dataset schema:" in system_content
+    assert "product_category" in system_content
+    assert "order_amount" in system_content
+    assert "units_sold" in system_content
+    assert "group_column" in system_content
+    assert "target_column" in system_content
+
+
+def test_manager_aggregate_non_numeric_target_hint_and_retry(monkeypatch):
+    df = pd.DataFrame({
+        "department": ["Engineering", "Sales", "Engineering"],
+        "revenue": [500.0, 200.0, 700.0]
+    })
+
+    responses = [
+        make_message([
+            make_tool_call("aggregate_data", {"target_column": "department", "operation": "sum"})
+        ]),
+        make_message(content="Please specify a numerical column for sum."),
+        make_message([
+            make_tool_call(
+                "aggregate_data",
+                {"group_column": "department", "target_column": "revenue", "operation": "sum"}
+            )
+        ]),
+        make_message(content="Engineering has the highest total revenue at 1,200.00.")
+    ]
+    seen_messages = []
+
+    def fake_ask_manager(messages, tools):
+        seen_messages.append([dict(m) for m in messages])
+        return responses.pop(0)
+
+    def real_like_executor(frame, tool_call):
+        from app.agent import execute_tool
+        return execute_tool(frame, tool_call)
+
+    monkeypatch.setattr("app.manager.ask_manager", fake_ask_manager)
+
+    tools = [{"type": "function", "function": {"name": "aggregate_data"}}]
+    result = run_manager(
+        df,
+        "Which department has the highest total revenue?",
+        tools,
+        real_like_executor
+    )
+
+    # First tool error includes generic schema-aware hint without exposing wrong data
+    first_tool_msg = next(m for m in seen_messages[1] if m.get("role") == "tool")
+    first_payload = json.loads(first_tool_msg["content"])
+    assert first_payload["success"] is False
+    assert first_payload["error"] == "Target column must be numerical for sum"
+    assert "department" in first_payload["hint"]
+    assert "revenue" in first_payload["hint"]
+
+    # Bounded retry nudge asks assistant (not user) to retry with corrected columns
+    retry_nudge = seen_messages[2][-1]
+    assert retry_nudge["role"] == "user"
+    assert "Do not ask the user to retry." in retry_nudge["content"]
+
+    # Second tool call succeeds with grouped aggregation
+    assert result["stop_reason"] == "completed"
+    assert result["tool_calls_count"] == 2
+    assert len(result["tool_results"]) == 1
+    assert result["tool_results"][0]["arguments"] == {
+        "group_column": "department",
+        "target_column": "revenue",
+        "operation": "sum"
+    }
+    totals = {r["department"]: r["result"] for r in result["tool_results"][0]["results"]}
+    assert totals == {"Engineering": 1200.0, "Sales": 200.0}
+
+
+def test_manager_aggregate_non_numeric_target_retry_is_bounded(monkeypatch):
+    df = pd.DataFrame({
+        "department": ["Engineering", "Sales"],
+        "revenue": [500.0, 200.0]
+    })
+
+    responses = [
+        make_message([
+            make_tool_call("aggregate_data", {"target_column": "department", "operation": "sum"})
+        ]),
+        make_message(content="Still asking user 1."),
+        make_message(content="Still asking user 2.")
+    ]
+    call_count = 0
+
+    def fake_ask_manager(messages, tools):
+        nonlocal call_count
+        call_count += 1
+        return responses.pop(0)
+
+    def real_like_executor(frame, tool_call):
+        from app.agent import execute_tool
+        return execute_tool(frame, tool_call)
+
+    monkeypatch.setattr("app.manager.ask_manager", fake_ask_manager)
+
+    tools = [{"type": "function", "function": {"name": "aggregate_data"}}]
+    result = run_manager(
+        df,
+        "Which department has the highest total revenue?",
+        tools,
+        real_like_executor
+    )
+
+    assert call_count == 3
+    assert result["tool_results"] == []
+    assert result["tool_calls_count"] == 1
+    assert result["stop_reason"] == "completed"
+    assert result["final_message"] == "Still asking user 2."
+
+
+def test_prepare_conversation_history_preserves_tool_call_id():
+    raw_history = [
+        {"role": "user", "content": "Total sales by region?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [make_tool_call("aggregate_data", {"target_column": "Sales"})]
+        },
+        {
+            "role": "tool",
+            "tool_name": "aggregate_data",
+            "tool_call_id": "call_aggregate_data",
+            "content": '{"success": true, "result": [{"Region": "West", "Sales": 900}]}'
+        },
+        {"role": "assistant", "content": "West leads at 900."}
+    ]
+
+    cleaned = prepare_conversation_history(raw_history)
+    assert cleaned[2]["tool_name"] == "aggregate_data"
+    assert cleaned[2]["tool_call_id"] == "call_aggregate_data"
+
+
+def test_manager_records_tool_call_id_and_appends_followup_distinctly(monkeypatch, sample_df):
+    history = [
+        {"role": "user", "content": "Turn 1 question"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_prev_1",
+                "function": {"name": "get_dataset_summary", "arguments": {}}
+            }]
+        },
+        {
+            "role": "tool",
+            "tool_name": "get_dataset_summary",
+            "tool_call_id": "call_prev_1",
+            "content": '{"success": true, "result": {"total_rows": 3}}'
+        },
+        {"role": "assistant", "content": "There are 3 rows."}
+    ]
+
+    captured = []
+
+    def fake_ask(messages, tools):
+        captured.append([dict(m) for m in messages])
+        if len(captured) == 1:
+            return make_message([{
+                "id": "call_curr_2",
+                "function": {"name": "get_column_info", "arguments": {}}
+            }])
+        return make_message(content="Done.")
+
+    monkeypatch.setattr("app.manager.ask_manager", fake_ask)
+
+    result = run_manager(
+        sample_df,
+        "Turn 2 question",
+        [],
+        fake_executor,
+        conversation_history=history
+    )
+
+    first_turn_msgs = captured[0]
+    assert first_turn_msgs[1]["content"] == "Turn 1 question"
+    assert first_turn_msgs[3]["tool_call_id"] == "call_prev_1"
+    assert first_turn_msgs[-1] == {"role": "user", "content": "Turn 2 question"}
+
+    curr_tool_msg = next(
+        m for m in result["conversation_history"]
+        if m.get("role") == "tool" and m.get("tool_name") == "get_column_info"
+    )
+    assert curr_tool_msg["tool_call_id"] == "call_curr_2"
+
+
+def test_build_dataset_schema_separates_identifiers_and_samples():
+    from app.manager import _build_dataset_schema, is_identifier_column
+
+    df = pd.DataFrame({
+        "order_id": ["ORD-1", "ORD-2", "ORD-3", "ORD-4", "ORD-5"],
+        "product_category": ["Electronics", "Books", "Home", "Electronics", "Apparel"],
+        "payment_method": ["Card", "UPI", "PayPal", "Card", "UPI"],
+        "order_amount": [499.5, 75.0, 200.0, 300.0, 125.0]
+    })
+
+    assert is_identifier_column("order_id", df["order_id"], len(df)) is True
+    assert is_identifier_column("customerId") is True
+    assert is_identifier_column("postal_code") is True
+    assert is_identifier_column("product_category", df["product_category"], len(df)) is False
+
+    schema = _build_dataset_schema(df)
+    assert schema["grouping_columns"] == ["product_category", "payment_method"]
+    assert schema["identifier_columns"] == ["order_id"]
+    assert "order_id" not in schema["category_values"]
+    assert "Electronics" in schema["category_values"]["product_category"]
+    assert "PayPal" in schema["category_values"]["payment_method"]
+
+
+def test_manager_percentage_rejects_accidental_identifier_and_retries(monkeypatch):
+    df = pd.DataFrame({
+        "order_id": ["ORD-1", "ORD-2", "ORD-3", "ORD-4", "ORD-5"],
+        "product_category": ["Electronics", "Books", "Home", "Electronics", "Apparel"],
+        "payment_method": ["Card", "UPI", "PayPal", "Card", "UPI"],
+        "order_amount": [500.0, 100.0, 200.0, 500.0, 200.0]
+    })
+
+    responses = [
+        make_message([
+            make_tool_call("calculate_percentage", {
+                "group_column": "order_id",
+                "target_column": "order_amount",
+                "operation": "sum",
+                "group_value": None
+            })
+        ]),
+        make_message([
+            make_tool_call("calculate_percentage", {
+                "group_column": "product_category",
+                "target_column": "order_amount",
+                "operation": "sum",
+                "group_value": "Electronics"
+            })
+        ]),
+        make_message(content="Electronics is 66.67% of total order_amount.")
+    ]
+    seen_messages = []
+
+    def fake_ask(messages, tools):
+        seen_messages.append([dict(m) for m in messages])
+        return responses.pop(0)
+
+    def real_executor(frame, tool_call):
+        from app.agent import execute_tool
+        return execute_tool(frame, tool_call)
+
+    monkeypatch.setattr("app.manager.ask_manager", fake_ask)
+
+    result = run_manager(
+        df,
+        "What percentage of the total order_amount comes from Electronics?",
+        [{"type": "function", "function": {"name": "calculate_percentage"}}],
+        real_executor
+    )
+
+    first_tool_msg = next(m for m in seen_messages[1] if m.get("role") == "tool")
+    first_payload = json.loads(first_tool_msg["content"])
+    assert first_payload["success"] is False
+    assert "order_id" in first_payload["hint"]
+    assert "product_category" in first_payload["hint"]
+    assert "Electronics" in first_payload["hint"]
+
+    assert result["stop_reason"] == "completed"
+    assert result["tool_calls_count"] == 2
+    assert result["tool_results"][0]["arguments"]["group_column"] == "product_category"
+    assert result["tool_results"][0]["arguments"]["group_value"] == "Electronics"
+    assert result["tool_results"][0]["results"][0]["percentage"] == pytest.approx(66.67)
+
+
+def test_manager_percentage_preserves_legitimate_identifier_queries(monkeypatch):
+    df = pd.DataFrame({
+        "order_id": ["ORD-1", "ORD-2", "ORD-3", "ORD-4", "ORD-5"],
+        "product_category": ["Electronics", "Books", "Home", "Electronics", "Apparel"],
+        "order_amount": [500.0, 100.0, 200.0, 500.0, 200.0]
+    })
+
+    def real_executor(frame, tool_call):
+        from app.agent import execute_tool
+        return execute_tool(frame, tool_call)
+
+    # Case 1: Explicit identifier value
+    r1_msgs = [
+        make_message([
+            make_tool_call("calculate_percentage", {
+                "group_column": "order_id",
+                "target_column": "order_amount",
+                "operation": "sum",
+                "group_value": "ORD-1"
+            })
+        ]),
+        make_message(content="ORD-1 accounts for 33.33%.")
+    ]
+    monkeypatch.setattr("app.manager.ask_manager", lambda m, t: r1_msgs.pop(0))
+    res1 = run_manager(
+        df,
+        "What percentage of the total order_amount comes from ORD-1?",
+        [{"type": "function", "function": {"name": "calculate_percentage"}}],
+        real_executor
+    )
+    assert res1["tool_calls_count"] == 1
+    assert res1["tool_results"][0]["arguments"]["group_column"] == "order_id"
+    assert res1["tool_results"][0]["results"][0]["percentage"] == pytest.approx(33.33)
+
+    # Case 2: Explicit per-ID breakdown (no group_value, column explicitly named)
+    r2_msgs = [
+        make_message([
+            make_tool_call("calculate_percentage", {
+                "group_column": "order_id",
+                "target_column": "order_amount",
+                "operation": "sum",
+                "group_value": None
+            })
+        ]),
+        make_message(content="Showing percentage by order_id.")
+    ]
+    monkeypatch.setattr("app.manager.ask_manager", lambda m, t: r2_msgs.pop(0))
+    res2 = run_manager(
+        df,
+        "Show the percentage of total order_amount by order_id.",
+        [{"type": "function", "function": {"name": "calculate_percentage"}}],
+        real_executor
+    )
+    assert res2["tool_calls_count"] == 1
+    assert res2["tool_results"][0]["arguments"]["group_column"] == "order_id"
+    assert len(res2["tool_results"][0]["results"]) == 5

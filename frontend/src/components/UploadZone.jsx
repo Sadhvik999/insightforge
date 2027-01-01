@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import {
   Upload,
   FileSpreadsheet,
@@ -10,14 +10,28 @@ import {
   Server,
 } from 'lucide-react'
 import { parseCSV, formatBytes } from '../utils/csvParser'
-import { inspectDataset } from '../api/client'
+import { inspectDataset, ensureServerSession } from '../api/client'
 
-export default function UploadZone({ dataset, onDatasetLoaded, onDatasetCleared }) {
+export default function UploadZone({
+  dataset,
+  sessionId,
+  onSessionIdChange,
+  onDatasetLoaded,
+  onDatasetCleared,
+}) {
   const [isDragging, setIsDragging] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [loadingStep, setLoadingStep] = useState('')
   const [errorMessage, setErrorMessage] = useState(null)
   const fileInputRef = useRef(null)
+  const isMountedRef = useRef(true)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
 
   const handleProcessFile = async (file) => {
     setErrorMessage(null)
@@ -43,9 +57,20 @@ export default function UploadZone({ dataset, onDatasetLoaded, onDatasetCleared 
 
       const parsed = parseCSV(text, 10)
 
-      // 2. Call backend POST /inspect endpoint with the actual file
+      // 2. Reuse App's existing or in-flight session (or create one) before calling POST /inspect
+      if (!sessionId && isMountedRef.current) {
+        setLoadingStep('Establishing secure session with backend...')
+      }
+      const activeSessionId = await ensureServerSession(sessionId, (nextId) => {
+        if (isMountedRef.current && typeof onSessionIdChange === 'function') {
+          onSessionIdChange(nextId)
+        }
+      })
+      if (!isMountedRef.current) return
+
       setLoadingStep('Uploading to FastAPI backend & analyzing full dataset...')
-      const report = await inspectDataset(file)
+      const report = await inspectDataset(file, { sessionId: activeSessionId })
+      if (!isMountedRef.current) return
 
       // 3. Calculate full dataset missing values from the backend report
       const totalMissing = Object.values(report.missing_values || {}).reduce(
@@ -74,11 +99,15 @@ export default function UploadZone({ dataset, onDatasetLoaded, onDatasetCleared 
         loadedAt: new Date().toLocaleTimeString(),
       })
     } catch (err) {
-      setErrorMessage(err.message || 'An error occurred while processing the dataset.')
-      onDatasetCleared()
+      if (isMountedRef.current) {
+        setErrorMessage(err.message || 'An error occurred while processing the dataset.')
+        onDatasetCleared()
+      }
     } finally {
-      setIsLoading(false)
-      setLoadingStep('')
+      if (isMountedRef.current) {
+        setIsLoading(false)
+        setLoadingStep('')
+      }
     }
   }
 

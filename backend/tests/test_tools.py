@@ -6,7 +6,8 @@ from app.tools import (
     get_column_info,
     get_dataset_summary,
     filter_data,
-    aggregate_data
+    aggregate_data,
+    calculate_percentage
 )
 
 
@@ -209,3 +210,64 @@ def test_aggregate_data_missing_target_column(sample_df):
 def test_aggregate_data_invalid_target_column(sample_df):
     with pytest.raises(ValueError):
         aggregate_data(sample_df, target_column="NonExistent")
+
+
+# --------------------------------------------------
+# Tests for calculate_percentage()
+# --------------------------------------------------
+
+def test_calculate_percentage_specific_group_sum(sample_df):
+    result = calculate_percentage(
+        sample_df,
+        group_column="City",
+        target_column="Salary",
+        operation="sum",
+        group_value="Mumbai"
+    )
+    assert len(result) == 1
+    assert result.iloc[0]["City"] == "Mumbai"
+    assert result.iloc[0]["value"] == pytest.approx(85000.0)
+    assert result.iloc[0]["overall_total"] == pytest.approx(200000.0)
+    assert result.iloc[0]["percentage"] == pytest.approx(42.5)
+
+
+def test_calculate_percentage_all_groups_sum_and_count(sample_df):
+    sum_res = calculate_percentage(
+        sample_df,
+        group_column="City",
+        target_column="Salary",
+        operation="sum"
+    )
+    assert len(sum_res) == 3
+    assert sum_res["percentage"].sum() == pytest.approx(100.0)
+    # Sorted descending by value
+    assert sum_res.iloc[0]["City"] == "Mumbai"
+
+    count_res = calculate_percentage(
+        sample_df,
+        group_column="City",
+        target_column="City",
+        operation="count",
+        group_value="delhi"  # case-insensitive match
+    )
+    assert len(count_res) == 1
+    assert count_res.iloc[0]["City"] == "Delhi"
+    assert count_res.iloc[0]["percentage"] == pytest.approx(40.0)
+
+
+def test_calculate_percentage_validation_errors(sample_df):
+    with pytest.raises(ValueError, match="Column not found"):
+        calculate_percentage(sample_df, "Missing", "Salary", "sum")
+
+    with pytest.raises(ValueError, match="Unsupported percentage operation"):
+        calculate_percentage(sample_df, "City", "Salary", "mean")
+
+    with pytest.raises(ValueError, match="Target column must be numerical"):
+        calculate_percentage(sample_df, "City", "Name", "sum")
+
+    with pytest.raises(ValueError, match="not found in column"):
+        calculate_percentage(sample_df, "City", "Salary", "sum", group_value="Kolkata")
+
+    zero_df = pd.DataFrame({"City": ["A", "B"], "Amount": [0, 0]})
+    with pytest.raises(ValueError, match="overall total is zero"):
+        calculate_percentage(zero_df, "City", "Amount", "sum")

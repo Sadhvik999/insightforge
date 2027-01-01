@@ -21,8 +21,8 @@ Only capabilities implemented in the current repository are listed below:
 
 - **Dataset inspection (`POST /inspect`)**: Row/column counts, column names and dtypes, missing-value counts and missingness intelligence (threshold defaults to `75.0`), duplicate row count, summary statistics (`describe()`), numerical summaries, categorical summaries, and correlation matrix (when at least 2 numeric columns exist).
 - **Data Cleaning Studio (`POST /clean` & `GET /clean/download/{download_id}`)**: 11-stage rule-based cleaning pipeline in `backend/app/cleaner.py` covering column name normalization, sentinel/infinite missing-value replacement, safe numeric string conversion (excluding identifier-like columns), missingness analysis, **mandatory** removal of columns with missing percentage `>=` threshold (`1`–`100`, default `75`), optional user-approved additional column drops, empty-row removal, duplicate-row removal (preserving first occurrence), ISO date detection/conversion, numerical (`median`/`mean`) and categorical imputation, IQR outlier detection/removal/capping, structured audit reporting, and tokenized CSV download with TTL expiration.
-- **Natural-language CSV analysis & follow-up conversations (`POST /analyze`)**: Coordinated multi-step manager workflow that dynamically builds 6 approved tool schemas from the uploaded dataset's columns and maintains conversation history across follow-up turns via `conversation_id`.
-- **Statistical, filtering, and grouped analysis**: Approved Python tools cover dataset summary, column info, row filtering (`eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `contains`, `in`, `not_in`, `is_null`, `not_null`), grouped or overall aggregation (`mean`, `sum`, `min`, `max`, `count`), and correlation analysis (`pearson`, `spearman`, `kendall`).
+- **Natural-language CSV analysis & follow-up conversations (`POST /analyze`)**: Coordinated multi-step manager workflow that dynamically builds 7 approved tool schemas from the uploaded dataset's columns and maintains conversation history across follow-up turns via `conversation_id`.
+- **Statistical, filtering, grouped, and percentage analysis**: Approved Python tools cover dataset summary, column info, row filtering (`eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `contains`, `in`, `not_in`, `is_null`, `not_null`), grouped or overall aggregation (`mean`, `sum`, `min`, `max`, `count`), group share/percentage of total (`calculate_percentage` for `sum` and `count`), and correlation analysis (`pearson`, `spearman`, `kendall`).
 - **Interactive Plotly visualizations**: Generates `bar`, `line`, `histogram`, and `scatter` charts on the backend via Plotly Express, rendered interactively in the dashboard with zoom, pan, hover tooltips, fullscreen modal view, and PNG export (`plotly.js-dist-min`).
 - **Multiple LLM providers & BYOK**:
   - **Local Ollama** (default: `http://localhost:11434`, model `qwen2.5:1.5b`, no API key required)
@@ -30,13 +30,13 @@ Only capabilities implemented in the current repository are listed below:
   - **Groq** (default base URL `https://api.groq.com/openai/v1`, model `llama-3.3-70b-versatile`)
   - **OpenRouter** (default base URL `https://openrouter.ai/api/v1`, model `meta-llama/llama-3.3-70b-instruct`)
   - **Custom API** (any OpenAI-compatible `/chat/completions` endpoint with custom base URL, model name, and optional Bearer API key)
-- **Session-based provider configuration & security protections**: Server-issued 256-bit session tokens (`secrets.token_hex(32)`), in-memory per-session credential isolation guarded by `threading.RLock`, masked key display (`masked_key`), secret scrubbing on error messages, SSRF URL validation (HTTPS required for remote endpoints; loopback HTTP only when `ALLOW_LOCAL_CUSTOM_API=true`; private/link-local/reserved/multicast/cloud-metadata IPs blocked), disabled HTTP redirects, explicit connect/read timeouts, and sliding-window rate limiting on `/config/test`.
+- **Session-based provider configuration & security protections**: Server-issued 256-bit session tokens (`secrets.token_hex(32)`), in-memory per-session credential isolation guarded by `threading.RLock`, masked key display (`masked_key`), secret scrubbing on error messages, SSRF URL validation (HTTPS required for remote endpoints; loopback HTTP only when `ALLOW_LOCAL_CUSTOM_API=true`; private/link-local/reserved/multicast/cloud-metadata IPs blocked), disabled HTTP redirects, explicit connect/read timeouts, and sliding-window rate limiting on `POST /config/session`, `POST /config/test`, `POST /inspect`, `POST /clean`, `GET /clean/download/{download_id}`, and `POST /analyze`.
 
 ---
 
 ## Architecture
 
-InsightForge uses a **single sequential manager loop** (not independent parallel agents). For each analysis request, `run_manager()` iteratively asks the configured LLM to pick one approved Python tool at a time (up to `MAX_TOOL_CALLS = 5`, with at most 1 retry nudge if no tool is called on an analytical or visualization request), executes the tool deterministically in Python, sanitizes raw Plotly figures out of the tool payload before returning evidence to the LLM, and then generates a unified response. When every executed tool is `aggregate_data`, summaries and key findings are produced deterministically in Python without an extra LLM explanation call.
+InsightForge uses a **single sequential manager loop** (not independent parallel agents). For each analysis request, `run_manager()` iteratively asks the configured LLM to pick one approved Python tool at a time (up to `MAX_TOOL_CALLS = 5`, with at most 1 retry nudge if no tool is called on an analytical or visualization request), executes the tool deterministically in Python, sanitizes raw Plotly figures out of the tool payload before returning evidence to the LLM, and then generates a unified response. When every executed tool is `aggregate_data` or `calculate_percentage`, summaries and key findings are produced deterministically in Python without an extra LLM explanation call.
 
 ```mermaid
 flowchart LR
@@ -196,14 +196,33 @@ Environment variables actually read by `backend/app/`:
 
 | Variable | Default | Where Read | Purpose |
 | --- | --- | --- | --- |
-| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000` | `main.py` | Comma-separated allowed CORS origins |
+| `INSIGHTFORGE_ENV` | `development` | `main.py` | Set to `production` to enforce explicit HTTPS `CORS_ORIGINS` |
+| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000` | `main.py` | Comma-separated allowed CORS origins (no wildcards; HTTPS required in production) |
+| `CORS_ALLOW_LOCALHOST_HTTP` | `false` | `main.py` | Explicitly allow localhost HTTP CORS origins in production mode |
 | `DEFAULT_AI_PROVIDER` | `ollama` | `llm_client.py` | Default provider for unconfigured sessions |
-| `ALLOW_LOCAL_CUSTOM_API` | `false` | `llm_client.py` | Set to `true` to permit loopback HTTP endpoints (required for local Ollama, vLLM, or LM Studio) |
+| `ALLOW_LOCAL_CUSTOM_API` | `false` | `llm_client.py` | Set to `true` to permit loopback HTTP endpoints for local **Ollama** and **Custom API** only (named cloud providers always reject loopback) |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | `llm_client.py` | Default Ollama base URL |
 | `DEFAULT_OLLAMA_MODEL` | `qwen2.5:1.5b` | `llm_client.py` | Default Ollama model |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | `llm_client.py` | Default OpenAI base URL |
 | `DEFAULT_OPENAI_MODEL` | `gpt-4o-mini` | `llm_client.py` | Default OpenAI model |
+| `INSIGHTFORGE_SESSION_TTL` | `3600` | `llm_client.py` | Session inactivity TTL in seconds |
+| `INSIGHTFORGE_MAX_SESSIONS` | `1000` | `llm_client.py` | Maximum active in-memory sessions |
+| `INSIGHTFORGE_MAX_RATE_LIMIT_KEYS` | `10000` | `llm_client.py` | Maximum tracked keys in `_TEST_RATE_LIMITS` after pruning |
+| `INSIGHTFORGE_RATE_LIMIT_WINDOW_SECONDS` | `60` | `llm_client.py` | Sliding window duration (seconds) for API rate limits |
+| `INSIGHTFORGE_SESSION_RATE_LIMIT` | `10` | `llm_client.py` | Max `POST /config/session` requests per IP per window |
+| `INSIGHTFORGE_INSPECT_RATE_LIMIT` | `20` | `llm_client.py` | Max `POST /inspect` requests per verified session per window |
+| `INSIGHTFORGE_CLEAN_RATE_LIMIT` | `10` | `llm_client.py` | Max `POST /clean` requests per verified session per window |
+| `INSIGHTFORGE_DOWNLOAD_RATE_LIMIT` | `30` | `llm_client.py` | Max `GET /clean/download/{download_id}` requests per verified session per window |
+| `INSIGHTFORGE_ANALYZE_RATE_LIMIT` | `15` | `llm_client.py` | Max `POST /analyze` requests per verified session per window |
+| `INSIGHTFORGE_CONFIG_TEST_IP_RATE_LIMIT` | `20` | `llm_client.py` | Max `POST /config/test` requests per IP per window |
+| `INSIGHTFORGE_CONFIG_TEST_SESSION_RATE_LIMIT` | `10` | `llm_client.py` | Max `POST /config/test` requests per verified session per window |
+| `INSIGHTFORGE_CONVERSATION_TTL` | `3600` | `conversation_store.py` | Conversation inactivity TTL in seconds |
+| `INSIGHTFORGE_MAX_CONVERSATIONS` | `200` | `conversation_store.py` | Maximum active in-memory conversations |
+| `INSIGHTFORGE_MAX_UPLOAD_BYTES` | `10485760` | `data_loader.py` | Maximum uploaded CSV file size in bytes (10 MB) |
+| `INSIGHTFORGE_MAX_CSV_ROWS` | `100000` | `data_loader.py` | Maximum allowed data rows in an uploaded CSV |
+| `INSIGHTFORGE_MAX_CSV_COLUMNS` | `100` | `data_loader.py` | Maximum allowed columns in an uploaded CSV |
 | `INSIGHTFORGE_EXPORT_TTL` | `3600` | `export_store.py` | Lifetime (seconds) of temporary cleaned CSV exports |
+| `INSIGHTFORGE_MAX_EXPORTS` | `200` | `export_store.py` | Maximum active temporary cleaned CSV exports |
 | `INSIGHTFORGE_EXPORT_DIR` | `<system temp>/insightforge_clean_exports` | `export_store.py` | Directory for temporary cleaned CSV files |
 
 Frontend environment variable (read by `frontend/src/api/client.js`):
@@ -270,7 +289,11 @@ Open the local Vite URL printed in the terminal (default: `http://localhost:5173
 
 ## API Reference
 
-All routes are defined in `backend/app/main.py`. Uploaded CSV files are read with `pd.read_csv(..., encoding="latin1")`. Session-aware endpoints accept the session token via the `X-Session-ID` header (preferred) and fall back to the request payload/form/query field where shown below.
+All routes are defined in `backend/app/main.py`.
+
+- **Session transport**: Send the server-issued token via the `X-Session-ID` header. `GET /config/current` explicitly rejects `?session_id=` query parameters (`400`). Legacy JSON body / `FormData` `session_id` fallbacks are retained only on `POST /config/test`, `POST /config/save`, `POST /config/clear`, and `POST /analyze` for compatibility.
+- **CSV upload validation & encoding**: `/inspect`, `/clean`, and `/analyze` share `load_and_validate_uploaded_csv()`. Streams are validated in 64 KiB chunks against `INSIGHTFORGE_MAX_UPLOAD_BYTES` (default `10485760` bytes / 10 MB → HTTP `413`), rejected if binary/control bytes are detected, decoded as **UTF-8 first (`utf-8-sig`, transparently stripping any UTF-8 BOM on re-uploaded exports) with automatic Latin-1 fallback**, strictly pre-validated with `csv.reader(..., strict=True)` against `INSIGHTFORGE_MAX_CSV_COLUMNS` (default `100` → HTTP `400`) and `INSIGHTFORGE_MAX_CSV_ROWS` (default `100000` → HTTP `400`), and parsed with `pd.read_csv(..., nrows=max_rows + 1)`. Cleaned CSV exports are written with UTF-8 BOM (`utf-8-sig`) so non-ASCII characters open reliably in spreadsheet apps such as Excel and Numbers and round-trip cleanly on re-upload.
+- **Error sanitization & headers**: All responses carry `X-Request-ID`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`; `/config/*` and `/clean/download/*` also set `Cache-Control: no-store`. Malformed JSON/type errors (`422`) never reflect raw request values, and unexpected errors (`500`) return a generic message plus `request_id` with scrubbed server-side tracebacks.
 
 ### `ConfigPayload` (JSON request model for `/config/test`, `/config/save`, `/config/clear`)
 
@@ -295,25 +318,25 @@ All routes are defined in `backend/app/main.py`. Uploaded CSV files are read wit
 
 | Method & Path | Input | Response & Errors |
 | --- | --- | --- |
-| `POST /config/session` | None | `200`: `{"session_id": "<64-char hex token>"}` |
-| `POST /config/test` | Header `X-Session-ID` (or `session_id` in JSON) + `ConfigPayload`. Does **not** save credentials. Rate-limited to `20/60s` per client IP and `10/60s` per session. | `200`: `{"success": true, "message": "..."}` <br> `400`: missing/invalid/expired token, URL validation failure, or provider connection error <br> `429`: rate limit exceeded |
-| `POST /config/save` | Header `X-Session-ID` (or `session_id` in JSON) + `ConfigPayload` | `200`: `{"success": true, "config": {"session_id", "provider", "model", "base_url", "has_api_key", "masked_key"}}` <br> `400`: missing/invalid/expired token or invalid provider settings |
-| `POST /config/clear` | Header `X-Session-ID` (or `session_id` in JSON `ConfigPayload`) | `200`: `{"success": true, "cleared": true \| false}` (removes credentials and invalidates the issued token) <br> `400`: missing/invalid/expired token |
-| `GET /config/current` | Optional header `X-Session-ID` (or query param `session_id`). If omitted, returns default provider settings. | `200`: `{"session_id", "provider", "model", "base_url", "has_api_key", "masked_key"}` <br> `400`: invalid/expired token |
+| `POST /config/session` | None. Rate-limited per client IP (`INSIGHTFORGE_SESSION_RATE_LIMIT`, default `10/60s`). | `200`: `{"session_id": "<64-char hex token>"}` <br> `429`: IP rate limit exceeded (with `Retry-After`) <br> `503`: session capacity reached (`INSIGHTFORGE_MAX_SESSIONS`) <br> `500`: generic sanitized error with `request_id` |
+| `POST /config/test` | Header `X-Session-ID` (or `session_id` in JSON) + `ConfigPayload`. Does **not** save credentials. Rate-limited to `20/60s` per client IP and `10/60s` per session. Rejects credentials, query params, and fragments in `base_url`. | `200`: `{"success": true, "message": "..."}` (safe provider-only message; omits URL, path, IP, and credentials) <br> `400`: missing/invalid/expired token, URL/SSRF failure, or sanitized provider failure <br> `422`: sanitized validation error <br> `429`: rate limit exceeded (with `Retry-After`) <br> `500`: generic sanitized error with `request_id` |
+| `POST /config/save` | Header `X-Session-ID` (or `session_id` in JSON) + `ConfigPayload`. Validates and normalizes `base_url` (lowercases scheme/host, omits default ports `80`/`443`, strips trailing slashes, rejects credentials/query/fragment). | `200`: `{"success": true, "config": {"session_id", "provider", "model", "base_url", "has_api_key", "masked_key"}}` <br> `400`: missing/invalid/expired token or invalid provider settings <br> `422`: sanitized validation error <br> `500`: generic sanitized error with `request_id` |
+| `POST /config/clear` | Header `X-Session-ID` (or `session_id` in JSON `ConfigPayload`) | `200`: `{"success": true, "cleared": true \| false}` (removes credentials and invalidates the issued token) <br> `400`: missing/invalid/expired token <br> `422`: sanitized validation error <br> `500`: generic sanitized error with `request_id` |
+| `GET /config/current` | Header `X-Session-ID` (required; `?session_id=` query parameter is rejected with `400`). | `200`: `{"session_id", "provider", "model", "base_url", "has_api_key", "masked_key"}` <br> `400`: query-param `session_id` supplied <br> `401`: missing, invalid, or expired token <br> `500`: generic sanitized error with `request_id` |
 
 ### Dataset Inspection & Cleaning
 
 | Method & Path | Input | Response & Errors |
 | --- | --- | --- |
-| `POST /inspect` | `multipart/form-data`: `file` (required `.csv`) | `200`: JSON-safe report with `rows`, `columns`, `column_names`, `data_types`, `missing_values`, `missing_value_intelligence`, `duplicate_rows`, `statistics`, `numerical_analysis`, `categorical_analysis`, `correlation_analysis` <br> `400`: non-CSV file <br> `500`: processing error |
-| `POST /clean` | `multipart/form-data`: `file` (required `.csv`), `threshold` (`float`, default `75.0`, must be `1`–`100`), `numerical_strategy` (`"median"` \| `"mean"`, default `"median"`), `categorical_fallback` (`str`, default `"Unknown"`), `remove_duplicates` (`bool`, default `true`), `outlier_treatment` (`"detect"` \| `"remove"` \| `"cap"`, default `"detect"`), `approved_drop_columns` (optional `str`, JSON list or comma-separated) | `200`: `original_rows`, `cleaned_rows`, `original_columns`, `cleaned_columns`, `columns`, `cleaning_report`, `download_id`, `download_url`, `download_filename` <br> `400`: invalid file, threshold, strategy, treatment, or column names <br> `500`: processing error |
-| `GET /clean/download/{download_id}` | Path param `download_id` (16–64 chars `[a-zA-Z0-9_-]`) | `200`: `text/csv` file download (`FileResponse`) <br> `404`: invalid, missing, or expired export |
+| `POST /inspect` | Header `X-Session-ID` (required) + `multipart/form-data`: `file` (required `.csv`). Per-session rate limit (`INSIGHTFORGE_INSPECT_RATE_LIMIT`, default `20/60s`). | `200`: JSON-safe report with `rows`, `columns`, `column_names`, `data_types`, `missing_values`, `missing_value_intelligence`, `duplicate_rows`, `statistics`, `numerical_analysis`, `categorical_analysis`, `correlation_analysis` <br> `400`: non-CSV, empty, binary, malformed CSV, or row/column limit exceeded <br> `401`: missing, invalid, or expired session token <br> `413`: file exceeds `INSIGHTFORGE_MAX_UPLOAD_BYTES` <br> `429`: rate limit exceeded (with `Retry-After`) <br> `500`: generic sanitized error with `request_id` |
+| `POST /clean` | Header `X-Session-ID` (required) + `multipart/form-data`: `file` (required `.csv`), `threshold` (`float`, default `75.0`, must be `1`–`100`), `numerical_strategy` (`"median"` \| `"mean"`, default `"median"`), `categorical_fallback` (`str`, default `"Unknown"`), `remove_duplicates` (`bool`, default `true`), `outlier_treatment` (`"detect"` \| `"remove"` \| `"cap"`, default `"detect"`), `approved_drop_columns` (optional `str`, JSON list or comma-separated). Per-session rate limit (`INSIGHTFORGE_CLEAN_RATE_LIMIT`, default `10/60s`). | `200`: `original_rows`, `cleaned_rows`, `original_columns`, `cleaned_columns`, `columns`, `cleaning_report`, `download_id`, `download_url`, `download_filename` <br> `400`: invalid file, threshold, strategy, treatment, column names, or row/column limit exceeded <br> `401`: missing, invalid, or expired session token <br> `413`: file exceeds `INSIGHTFORGE_MAX_UPLOAD_BYTES` <br> `429`: rate limit exceeded (with `Retry-After`) <br> `503`: export capacity reached (`INSIGHTFORGE_MAX_EXPORTS`) <br> `500`: generic sanitized error with `request_id` |
+| `GET /clean/download/{download_id}` | Header `X-Session-ID` (required) + path param `download_id` (16–64 chars `[a-zA-Z0-9_-]`). Per-session rate limit (`INSIGHTFORGE_DOWNLOAD_RATE_LIMIT`, default `30/60s`). Ownership verified against creating session. | `200`: `text/csv` `FileResponse` with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and formula-injection neutralization <br> `401`: missing, invalid, or expired session token <br> `404`: uniform generic response for invalid, nonexistent, expired, or cross-session exports <br> `429`: rate limit exceeded (with `Retry-After`) |
 
 ### AI Analysis
 
 | Method & Path | Input | Response & Errors |
 | --- | --- | --- |
-| `POST /analyze` | `multipart/form-data`: `question` (required non-empty `str`), `file` (required `.csv` on first turn; forbidden on follow-ups), `conversation_id` (optional `str` for follow-ups), optional `session_id` form field or `X-Session-ID` header. If a supplied session token is invalid/unissued/expired, `/analyze` falls back to default local Ollama configuration instead of exposing any saved session credentials. | `200`: `question`, `selected_tool`, `arguments`, `summary`, `key_findings`, `results` (populated only for single-tool calls; otherwise `null`), `tool_results` (includes Plotly figure JSON for `visualize_data`), `tool_calls_count`, `stop_reason`, `conversation_history`, `conversation_id` <br> `400`: empty question, missing/invalid CSV, empty CSV, uploading a file with an existing `conversation_id`, or analysis `ValueError` <br> `404`: unknown `conversation_id` <br> `503`: LLM provider `RuntimeError` <br> `500`: unexpected error |
+| `POST /analyze` | Header `X-Session-ID` (required; `session_id` form fallback supported) + `multipart/form-data`: `question` (required non-empty `str`), `file` (required `.csv` on first turn; forbidden on follow-ups), `conversation_id` (optional `str` for follow-ups). Per-session rate limit (`INSIGHTFORGE_ANALYZE_RATE_LIMIT`, default `15/60s`). | `200`: `question`, `selected_tool`, `arguments`, `summary`, `key_findings`, `results` (populated only for single-tool calls; otherwise `null`), `tool_results` (includes Plotly figure JSON for `visualize_data`), `tool_calls_count`, `stop_reason`, `conversation_history`, `conversation_id` <br> `400`: empty question, missing/invalid CSV, empty CSV, uploading a file with an existing `conversation_id`, row/column limit exceeded, or analysis `ValueError` <br> `401`: missing, invalid, or expired session token (**no** fallback to default Ollama) <br> `403`: cross-session conversation access denied <br> `404`: unknown or expired `conversation_id` <br> `413`: file exceeds `INSIGHTFORGE_MAX_UPLOAD_BYTES` <br> `429`: rate limit exceeded (with `Retry-After`) <br> `503`: conversation capacity reached (`INSIGHTFORGE_MAX_CONVERSATIONS`) or LLM provider error <br> `500`: generic sanitized error with `request_id` |
 
 ---
 
@@ -327,7 +350,7 @@ Requires `backend/requirements-dev.txt`. Run from the repository root (`pytest.i
 backend/venv/bin/pytest -q
 ```
 
-Verified result in a clean virtual environment (**without** a live local Ollama server running): **269 passed, 1 skipped, 1 warning** (`StarletteDeprecationWarning` about `httpx`/`httpx2`) in 6.71s. Normal `pytest` runs mock Ollama HTTP requests and do not require Ollama to be installed or running.
+Verified result (**without** a live local Ollama server running): **415 passed, 1 skipped, 1 warning** (`StarletteDeprecationWarning` about `httpx`/`httpx2`) in 11.58s. Normal `pytest` runs mock outbound HTTP requests and do not require Ollama to be installed or running.
 
 An optional live Ollama integration test (`backend/tests/test_tool_call.py::test_tool_call_live_ollama`, marked `@pytest.mark.integration`) is skipped by default. To run it against a local Ollama server with `qwen2.5:1.5b`:
 
@@ -346,7 +369,7 @@ npm --prefix frontend run build
 ```
 
 Verified results:
-- `npm --prefix frontend test`: **23 passed, 0 failed** (`node --test src/api/client.test.js`)
+- `npm --prefix frontend test`: **43 passed, 0 failed** (`node --test src/api/client.test.js src/utils/suggestedQuestions.test.js`)
 - `npm --prefix frontend run lint`: **passed** (0 errors, 0 warnings)
 - `npm --prefix frontend run build`: **passed** (emits a Vite chunk-size warning because `plotly.js-dist-min` is bundled into the main JS chunk)
 
@@ -354,17 +377,37 @@ Verified results:
 
 ## Security and Limitations
 
-This repository is intended for local use and portfolio/code review. It is **not** hardened as a multi-tenant production SaaS service. Current protections and known limitations:
+This repository is intended for local use, single-worker demos, and portfolio/code review. It is **not** a horizontally scaled multi-tenant SaaS service. Current protections and known limitations:
 
-- **Session-based provider configuration**: `POST /config/session` issues 256-bit random tokens stored in memory (`_ISSUED_SESSIONS`, `_USER_SESSIONS`) with a 1-hour (`3600s`) inactivity TTL. Saving, testing, reading, and clearing `/config/*` require a valid server-issued token. Note that `POST /config/session` itself is anonymous and has no built-in rate limiting or authentication; public deployments should place IP rate limiting or an API gateway in front of it.
-- **No browser/disk persistence for API keys**: The frontend never writes API keys to `localStorage`, `sessionStorage`, or cookies, and clears the raw input after saving. The backend holds keys only in process memory, scrubs secrets/headers from error messages, and returns only `masked_key` (`••••••••<last4>`).
-- **HTTPS & local endpoint policy**: Remote provider URLs must use `https://`. Plain `http://` loopback endpoints (`localhost`, `127.0.0.1`, `::1`) are rejected unless `ALLOW_LOCAL_CUSTOM_API=true` is explicitly set. Production deployments must enforce HTTPS/TLS at a reverse proxy and restrict `CORS_ORIGINS` to trusted origins.
-- **Redirects & SSRF validation**: Outbound provider requests disable redirects (`allow_redirects=False`), reject 3xx responses, set explicit connect/read timeouts, and block private, loopback (when disallowed), link-local, multicast, reserved, unspecified, and known cloud-metadata IPv4/IPv6 addresses (`169.254.169.254`, `fd00:ec2::254`, `metadata.google.internal`, etc.).
-- **DNS rebinding limitation (TOCTOU)**: `validate_custom_api_url()` resolves and validates hostnames prior to calling `requests`. Because the HTTP transport does not pin the resolved IP address, a theoretical DNS rebinding window remains between validation and connection.
-- **In-memory state & multi-worker deployments**: Session tokens, BYOK credentials, rate-limit counters (`_TEST_RATE_LIMITS`), and conversations (`CONVERSATIONS`) live in per-process Python dictionaries. Restarting the server clears them, and running multiple Uvicorn/Gunicorn workers breaks session sharing unless sticky sessions or an external store (e.g., Redis) are used.
-- **Conversation store gaps**: `backend/app/conversation_store.py` currently has no TTL/eviction limit and does not tie `conversation_id` to a session token.
-- **Temporary cleaned CSV exports**: Cleaned files are written to local disk under `INSIGHTFORGE_EXPORT_DIR` (default: `<tempdir>/insightforge_clean_exports`) with a default TTL of `3600` seconds. Expiration cleanup runs lazily during `save_cleaned_export()` and `get_cleaned_export()` rather than on a background scheduler.
-- **CSV encoding**: Backend endpoints decode uploaded CSV files with `encoding="latin1"`; UTF-8 files containing characters outside Latin-1 may display mojibake.
+- **Session-based authentication & lifecycle**: `POST /config/session` issues 256-bit random tokens stored in memory (`_ISSUED_SESSIONS`, `_USER_SESSIONS`) with a 1-hour (`3600s`) inactivity TTL and capacity cap (`INSIGHTFORGE_MAX_SESSIONS=1000`). Session creation is rate-limited per IP (`INSIGHTFORGE_SESSION_RATE_LIMIT=10/60s`). `/config/*`, `/inspect`, `/clean`, `/clean/download/{download_id}`, and `/analyze` all enforce valid server-issued tokens (`400` on `/config/*`, `401` on dataset/analysis/download endpoints).
+- **No browser/disk persistence for API keys**: The frontend never writes API keys to `localStorage`, `sessionStorage`, or cookies, and clears the raw input after saving. The backend holds keys only in process memory, scrubs secrets/headers/session tokens from logs and errors, returns only `masked_key` (`••••••••<last4>`), and omits URLs/IPs/paths/query params from provider success and error responses.
+- **Base URL validation & normalization**: `resolve_and_pin_endpoint()` rejects embedded credentials, query parameters, fragments (including empty trailing `?`/`#`), unsupported schemes, invalid ports, IPv6 zone IDs, and known cloud metadata endpoints. Accepted URLs are normalized canonically (lowercased scheme/host, default ports `80`/`443` removed, trailing slashes stripped, legitimate path prefixes preserved).
+- **HTTPS & local endpoint policy**: Remote provider URLs must use `https://`. Plain `http://` loopback endpoints (`localhost`, `127.0.0.1`, `::1`, `*.localhost`) are disabled by default (`ALLOW_LOCAL_CUSTOM_API=false`) and permitted only for **Ollama** and **Custom API** when `ALLOW_LOCAL_CUSTOM_API=true`. Named cloud providers (`openai`, `openai_compatible`, `groq`, `openrouter`) **always** reject loopback destinations (`allow_local=False`).
+- **Redirects, SSRF & DNS rebinding protection (IP pinning)**: Outbound provider requests disable redirects (`allow_redirects=False` plus `_NoRedirectSession`), reject 3xx responses, ignore environment proxy variables (`trust_env=False`), enforce TLS verification (`verify=True`), set explicit connect/read timeouts, and reject private, loopback (when disallowed), link-local, multicast, reserved, unspecified, non-global (e.g., CGNAT `100.64.0.0/10`), IPv4-mapped restricted IPv6, and cloud-metadata addresses. `resolve_and_pin_endpoint()` resolves hostnames via `socket.getaddrinfo(..., proto=socket.IPPROTO_TCP)` and rejects mixed public + restricted DNS responses; `_PinnedDNSHTTPAdapter` connects TCP sockets directly to the validated IP literals without re-resolving DNS while preserving the original hostname for `Host`, TLS SNI, and OpenSSL certificate verification.
+- **CORS & response headers**: `parse_and_validate_cors_origins()` validates `CORS_ORIGINS` at startup, rejects wildcard origins in all modes, and enforces explicit HTTPS origins when `INSIGHTFORGE_ENV=production` (unless `CORS_ALLOW_LOCALHOST_HTTP=true` is explicitly set for localhost testing). `allow_credentials=False`, methods are limited to `GET`, `POST`, `OPTIONS`, and headers to `Content-Type`, `X-Session-ID`. Global responses set `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `X-Request-ID`; `/config/*` and `/clean/download/*` set `Cache-Control: no-store`.
+- **Rate limiting & capacity caps**: Shared sliding-window rate limiter (`check_rate_limit()`) protects session creation, config test (IP + session), inspect, clean, download, and analyze endpoints, returning `429` with `Retry-After` and bounding tracked keys via `INSIGHTFORGE_MAX_RATE_LIMIT_KEYS=10000`. Note that exhausting global capacity caps can temporarily reject new legitimate callers until windows/TTLs expire.
+- **Conversation ownership & lifecycle**: Conversations store `owner_session_id`, `created_at`, `last_active`, and `ttl` under a re-entrant lock. `POST /analyze` verifies ownership (`403` on cross-session access), refreshes `last_active` on verified access/updates, purges expired conversations on access/creation, and enforces `INSIGHTFORGE_MAX_CONVERSATIONS=200` (`503` when full) without evicting active conversations.
+- **Temporary cleaned CSV exports**: Cleaned files are stored in `INSIGHTFORGE_EXPORT_DIR` (default: `<tempdir>/insightforge_clean_exports`, mode `0700`) with mode `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW`), constant-time ownership verification, spreadsheet formula-injection neutralization, TTL (`INSIGHTFORGE_EXPORT_TTL=3600`), and capacity limit (`INSIGHTFORGE_MAX_EXPORTS=200`). Tracked expired entries purge immediately on access/save; disk orphan/symlink directory scans are throttled to at most once every 30 seconds.
+- **CSV encoding & parsing**: Uploaded CSVs are validated for actual byte size, binary/control bytes, and strict syntax/row/column limits, then decoded as **UTF-8 first (`utf-8-sig`, stripping any BOM on re-uploaded files) with Latin-1 fallback**. Cleaned CSV exports are encoded as UTF-8 with BOM (`utf-8-sig`) to preserve non-ASCII characters across spreadsheet apps (Excel, Numbers) and re-uploads. Large dense CSVs still expand in memory when stored as DataFrames in `CONVERSATIONS`.
+
+---
+
+## Deployment Guidance
+
+- **Single Uvicorn worker only**: Sessions, BYOK credentials, rate-limit buckets, conversations, and export metadata are stored in **process-local memory**. Launch the backend with **one worker** (`uvicorn app.main:app --workers 1 --host 0.0.0.0 --port 8000`). Running multiple workers or replicas breaks session sharing and multiplies per-IP rate limits unless you migrate state to shared storage (e.g., Redis and object storage).
+- **Production environment settings**:
+  - `INSIGHTFORGE_ENV=production`
+  - `CORS_ORIGINS=https://your-frontend.example.com` (explicit HTTPS origins; no wildcards)
+  - `CORS_ALLOW_LOCALHOST_HTTP=false`
+  - `ALLOW_LOCAL_CUSTOM_API=false`
+  - Terminate HTTPS/TLS and set `Strict-Transport-Security` (and frontend CSP/frame headers) at your reverse proxy or frontend host.
+- **Reverse proxy & client IP handling**: Application code uses `request.client.host` and never blindly trusts `X-Forwarded-For` / `X-Real-IP`. When running behind a trusted reverse proxy, pass explicit flags to Uvicorn:
+  ```bash
+  uvicorn app.main:app --workers 1 --proxy-headers --forwarded-allow-ips=<trusted-proxy-ip>
+  ```
+- **Local Ollama cannot be reached by a hosted backend**: Ollama inference runs on the backend host's loopback interface (`http://localhost:11434`). A cloud-hosted backend cannot access a user's personal local Ollama server; hosted users must configure a public HTTPS BYOK provider (OpenAI, Groq, OpenRouter, or an HTTPS Custom API endpoint).
+- **Outbound proxy & container networking**: Because `trust_env=False` ignores `HTTP_PROXY`/`HTTPS_PROXY` on provider calls, outbound proxies must be routed transparently at the network layer. Private container bridge IPs (e.g., `172.17.x.x`) are blocked by SSRF rules; pair DNS pinning with egress firewall rules blocking private and cloud-metadata subnets as defense in depth.
+- **Edge protection**: Because `POST /config/session` is anonymous (IP rate-limited only), public internet deployments should sit behind an API gateway, CDN/WAF rate limiting, and bot protection.
 
 ---
 
@@ -372,7 +415,8 @@ This repository is intended for local use and portfolio/code review. It is **not
 
 The items below are **planned future improvements** (not yet implemented):
 
-- Persistent/shared session, rate-limit, and conversation storage (e.g., Redis) with TTL eviction and conversation ownership checks.
+- Persistent/shared session, rate-limit, conversation, and export storage (e.g., Redis + object storage) for multi-worker/horizontal deployments.
 - Code-splitting the frontend bundle to reduce the `plotly.js-dist-min` chunk size warning.
-- Automated UTF-8 / encoding detection for CSV uploads and background cleanup for expired exports.
-- Deployment configuration (e.g., containerization, reverse-proxy HTTPS setup, and CI workflow).
+- Background scheduled cleanup for expired sessions, conversations, and temporary CSV exports (currently request-triggered with 30s orphan-scan throttling).
+- React DOM component tests (e.g., jsdom/Testing Library) for Settings, Cleaning, and Upload panel interactions.
+- Deployment configuration (containerization, reverse-proxy HTTPS setup, and CI workflow).

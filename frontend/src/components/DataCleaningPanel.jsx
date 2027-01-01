@@ -24,7 +24,7 @@ import {
   Filter,
   Download,
 } from 'lucide-react'
-import { cleanDataset, downloadCleanedDataset } from '../api/client'
+import { cleanDataset, downloadCleanedDataset, ensureServerSession } from '../api/client'
 
 // Identifier detection regex helper for client-side pre-cleaning preview
 const IDENTIFIER_REGEX = /(^|[\s_-])(id|identifier|key|uuid|guid|code|pk|fk|ssn|ein|tin)([\s_-]|$)|[a-z0-9]id$/i
@@ -35,6 +35,8 @@ function isIdentifierColumnName(colName) {
 
 export default function DataCleaningPanel({
   dataset,
+  sessionId,
+  onSessionIdChange,
   cleaningResult: externalResult,
   onCleaningResultChange,
   onNavigateToOverview,
@@ -198,7 +200,10 @@ export default function DataCleaningPanel({
         : 'cleaned_dataset.csv')
 
     try {
-      const res = await downloadCleanedDataset(downloadRef, fallbackName)
+      const activeSessionId = await ensureServerSession(sessionId, onSessionIdChange)
+      const res = await downloadCleanedDataset(downloadRef, fallbackName, {
+        sessionId: activeSessionId,
+      })
       setDownloadSuccessMessage(`Cleaned dataset downloaded successfully as ${res.filename}`)
     } catch (err) {
       setDownloadErrorMessage(err.message || 'Failed to download cleaned dataset.')
@@ -219,12 +224,14 @@ export default function DataCleaningPanel({
     setDownloadErrorMessage(null)
 
     try {
+      const activeSessionId = await ensureServerSession(sessionId, onSessionIdChange)
       const response = await cleanDataset(dataset.file, {
         threshold,
         numericalStrategy,
         outlierTreatment,
         removeDuplicates,
         approvedDropColumns: approvedDrops,
+        sessionId: activeSessionId,
       })
       setCleaningResult(response)
     } catch (err) {

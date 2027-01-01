@@ -1,6 +1,9 @@
 
-from app.response_generator import generate_aggregate_response
-from app.response_generator import generate_multi_analysis_response
+from app.response_generator import (
+    generate_aggregate_response,
+    generate_percentage_response,
+    generate_multi_analysis_response
+)
 
 def test_aggregate_response_identifies_highest():
     arguments = {
@@ -266,3 +269,56 @@ def test_multi_analysis_with_multiple_overall_aggregations():
         "Total Sales: 2,297,200.86.",
         "Total Profit: 286,397.02."
     ]
+
+
+def test_generate_percentage_response_single_group():
+    arguments = {
+        "group_column": "product_category",
+        "target_column": "order_amount",
+        "operation": "sum",
+        "group_value": "Electronics"
+    }
+    results = [{
+        "product_category": "Electronics",
+        "value": 2048.5,
+        "overall_total": 2891.0,
+        "percentage": 70.86
+    }]
+
+    response = generate_percentage_response(arguments, results)
+    assert "70.86%" in response["summary"]
+    assert "2,048.50" in response["summary"]
+    assert "2,891.00" in response["summary"]
+    assert any("70.86%" in f for f in response["key_findings"])
+
+
+def test_multi_analysis_with_percentage_and_aggregation():
+    tool_results = [
+        {
+            "tool": "calculate_percentage",
+            "arguments": {
+                "group_column": "Region",
+                "target_column": "Sales",
+                "operation": "sum",
+                "group_value": "West"
+            },
+            "results": [{
+                "Region": "West",
+                "value": 750.0,
+                "overall_total": 1000.0,
+                "percentage": 75.0
+            }]
+        },
+        {
+            "tool": "aggregate_data",
+            "arguments": {"target_column": "Sales", "operation": "sum"},
+            "results": [{"result": 1000.0}]
+        }
+    ]
+
+    response = generate_multi_analysis_response(
+        "What percentage of total Sales is West?",
+        tool_results
+    )
+    assert "75.00%" in response["summary"]
+    assert "The total Sales is 1,000.00." in response["summary"]

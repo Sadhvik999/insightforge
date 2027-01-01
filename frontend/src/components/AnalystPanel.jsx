@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, useMemo } from 'react'
 import {
   Bot,
   Send,
@@ -15,7 +15,8 @@ import {
   X,
   BarChart3,
 } from 'lucide-react'
-import { analyzeDataset } from '../api/client'
+import { analyzeDataset, ensureServerSession } from '../api/client'
+import { generateSuggestedQuestions } from '../utils/suggestedQuestions'
 import PlotlyChart from './PlotlyChart'
 
 const initialWelcomeMessage = {
@@ -31,6 +32,7 @@ export default function AnalystPanel({
   conversationId: externalConversationId,
   onConversationIdChange,
   sessionId,
+  onSessionIdChange,
   messages: externalMessages,
   onMessagesChange,
   onFigureGenerated,
@@ -68,19 +70,10 @@ export default function AnalystPanel({
     setInternalMessages(updater)
   }
 
-  const suggestedQuestions = dataset?.fileName
-    ? [
-        'Plot a bar chart of Sales by Region',
-        'Plot a scatter chart of Sales vs Profit',
-        'Plot a histogram of Profit',
-        'Which region has the highest total sales?',
-      ]
-    : [
-        'Which region has the highest average sales?',
-        'What is the distribution of Profit across categories?',
-        'Identify potential outliers using IQR method',
-        'Plot a scatter visualization of Sales vs Profit',
-      ]
+  const suggestedQuestions = useMemo(
+    () => generateSuggestedQuestions(dataset),
+    [dataset]
+  )
 
   useEffect(() => {
     if (chatScrollRef.current) {
@@ -120,13 +113,16 @@ export default function AnalystPanel({
     setIsAnalyzing(true)
 
     try {
+      // Ensure a valid server-issued session exists (reusing any active or in-flight request)
+      const activeSessionId = await ensureServerSession(sessionId, onSessionIdChange)
+
       // First turn sends the CSV file; follow-ups send only question & conversation_id
       const isFirstTurn = !currentConversationId
       const response = await analyzeDataset({
         question: query,
         file: isFirstTurn ? dataset.file : null,
         conversationId: isFirstTurn ? null : currentConversationId,
-        sessionId,
+        sessionId: activeSessionId,
       })
 
       if (response?.conversation_id) {
@@ -523,7 +519,7 @@ export default function AnalystPanel({
           disabled={isAnalyzing}
           placeholder={
             dataset?.fileName
-              ? `Ask a question about ${dataset.fileName} (e.g. 'Plot a bar chart of Sales by Region')...`
+              ? `Ask a question about ${dataset.fileName} (e.g. '${suggestedQuestions[0] || 'Give me a summary of this dataset'}')...`
               : 'Upload a CSV dataset first to start asking questions...'
           }
           value={inputPrompt}

@@ -47,9 +47,9 @@ export async function checkBackendHealth() {
 
 /**
  * Inspect a dataset by uploading a CSV file to the backend.
- * POST /inspect (multipart/form-data with field 'file')
+ * POST /inspect (multipart/form-data with field 'file', requires X-Session-ID header)
  */
-export async function inspectDataset(file) {
+export async function inspectDataset(file, { sessionId = null } = {}) {
   if (!file) {
     throw new Error('No dataset file provided for inspection.')
   }
@@ -58,12 +58,20 @@ export async function inspectDataset(file) {
     throw new Error('Only CSV files are supported (.csv).')
   }
 
+  const cleanSessionId = sessionId ? String(sessionId).trim() : ''
+  if (!cleanSessionId) {
+    throw new Error('A valid server-issued session token is required to inspect datasets.')
+  }
+
   const formData = new FormData()
   formData.append('file', file)
 
   try {
     const res = await fetch(`${API_BASE_URL}/inspect`, {
       method: 'POST',
+      headers: {
+        'X-Session-ID': cleanSessionId,
+      },
       body: formData,
       // Note: Do not manually set Content-Type header; the browser automatically adds multipart boundary.
     })
@@ -101,6 +109,7 @@ export async function cleanDataset(
     outlierTreatment = 'detect',
     removeDuplicates = true,
     approvedDropColumns = [],
+    sessionId = null,
   } = {}
 ) {
   if (!file) {
@@ -125,9 +134,15 @@ export async function cleanDataset(
     )
   }
 
+  const headers = {}
+  if (sessionId) {
+    headers['X-Session-ID'] = String(sessionId).trim()
+  }
+
   try {
     const res = await fetch(`${API_BASE_URL}/clean`, {
       method: 'POST',
+      headers,
       body: formData,
     })
 
@@ -156,7 +171,7 @@ export async function cleanDataset(
  * Run context-aware natural language analysis or visualization.
  * POST /analyze (FormData: question, file [optional], conversation_id [optional], session_id [optional])
  */
-export async function analyzeDataset({ question, file, conversationId, sessionId, isRetry = false } = {}) {
+export async function analyzeDataset({ question, file, conversationId, sessionId } = {}) {
   if (!question || !question.trim()) {
     throw new Error('Question cannot be empty.')
   }
@@ -197,22 +212,6 @@ export async function analyzeDataset({ question, file, conversationId, sessionId
         // Fallback
       }
 
-      // Auto-heal: If an unissued or expired session token was rejected,
-      // retry once without the stale session ID so visualization/analysis succeeds.
-      if (
-        res.status === 400 &&
-        (detail.includes('Invalid or unissued session token') || detail.includes('expired')) &&
-        !isRetry
-      ) {
-        return analyzeDataset({
-          question,
-          file,
-          conversationId,
-          sessionId: null,
-          isRetry: true,
-        })
-      }
-
       const err = new Error(detail)
       err.status = res.status
       throw err
@@ -233,7 +232,7 @@ export async function analyzeDataset({ question, file, conversationId, sessionId
  * @param {string} [fallbackFilename='cleaned_dataset.csv'] - Fallback filename
  * @returns {Promise<{ success: boolean, filename: string, blob: Blob }>}
  */
-export async function downloadCleanedDataset(downloadUrlOrId, fallbackFilename) {
+export async function downloadCleanedDataset(downloadUrlOrId, fallbackFilename, { sessionId = null } = {}) {
   if (!downloadUrlOrId || typeof downloadUrlOrId !== 'string' || !downloadUrlOrId.trim()) {
     throw new Error('No download URL or download ID provided.')
   }
@@ -248,9 +247,15 @@ export async function downloadCleanedDataset(downloadUrlOrId, fallbackFilename) 
     requestUrl = `${API_BASE_URL}/clean/download/${encodeURIComponent(cleanTarget)}`
   }
 
+  const headers = {}
+  if (sessionId) {
+    headers['X-Session-ID'] = String(sessionId).trim()
+  }
+
   try {
     const res = await fetch(requestUrl, {
       method: 'GET',
+      headers,
     })
 
     if (!res.ok) {
@@ -313,7 +318,8 @@ export async function downloadCleanedDataset(downloadUrlOrId, fallbackFilename) 
 }
 
 /**
- * Issue a new cryptographically random session identifier from the backend (or local CSPRNG).
+ * Issue a new authoritative cryptographically random session token from the backend.
+ * Never generates a fake client-side fallback token.
  * POST /config/session
  */
 export async function createAISession() {
@@ -321,25 +327,29 @@ export async function createAISession() {
     const res = await fetch(`${API_BASE_URL}/config/session`, {
       method: 'POST',
     })
-    if (res.ok) {
-      const data = await res.json()
-      if (data?.session_id) return data.session_id
+    if (!res.ok) {
+      let detail = `Failed to create session with status ${res.status}`
+      try {
+        const errorData = await res.json()
+        if (errorData?.detail) {
+          detail = errorData.detail
+        }
+      } catch {
+        // Fallback to default message
+      }
+      const err = new Error(detail)
+      err.status = res.status
+      throw err
     }
-  } catch {
-    // Fallback to local browser CSPRNG if backend is unreachable
-  }
 
-  if (typeof crypto !== 'undefined') {
-    if (crypto.randomUUID) {
-      return crypto.randomUUID().replace(/-/g, '')
+    const data = await res.json()
+    if (!data?.session_id) {
+      throw new Error('Backend did not return a valid session token.')
     }
-    if (crypto.getRandomValues) {
-      const bytes = new Uint8Array(16)
-      crypto.getRandomValues(bytes)
-      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
-    }
+    return data.session_id
+  } catch (err) {
+    throw formatNetworkError(err)
   }
-  return null
 }
 
 /**
@@ -498,15 +508,108 @@ export async function clearAIProviderConfiguration(sessionId) {
   }
 }
 
+let _pendingSessionPromise = null
+const _pendingSessionListeners = new Set()
+
+/**
+ * Reuse an existing server-issued session token when present, or request a new
+ * authoritative token from POST /config/session and propagate it via onSessionIdChange.
+ * Concurrent calls without an existing session share a single in-flight request so only
+ * one server session is created and every caller receives the same token.
+ * The in-flight handle is cleared on settle (never caches resolved tokens).
+ * Never swallows errors and never generates a fake client-side fallback token.
+ */
+export async function ensureServerSession(
+  currentSessionId,
+  onSessionIdChange,
+  deps = {}
+) {
+  const existing = typeof currentSessionId === 'string' ? currentSessionId.trim() : ''
+  if (existing) {
+    return existing
+  }
+
+  if (typeof onSessionIdChange === 'function') {
+    _pendingSessionListeners.add(onSessionIdChange)
+  }
+
+  if (!_pendingSessionPromise) {
+    const createFn = deps.createFn || createAISession
+    let currentPromise = null
+    currentPromise = (async () => {
+      const nextSessionId = await createFn()
+      if (!nextSessionId) {
+        throw new Error(
+          'Unable to establish an authoritative server session. Please ensure the backend is running.'
+        )
+      }
+      const listeners = Array.from(_pendingSessionListeners)
+      _pendingSessionListeners.clear()
+      for (const listener of listeners) {
+        listener(nextSessionId)
+      }
+      return nextSessionId
+    })().finally(() => {
+      if (_pendingSessionPromise === currentPromise) {
+        _pendingSessionPromise = null
+        _pendingSessionListeners.clear()
+      }
+    })
+    _pendingSessionPromise = currentPromise
+  }
+
+  return _pendingSessionPromise
+}
+
+/**
+ * Clear server-side AI configuration and immediately obtain a fresh authoritative
+ * server-issued session token. Never generates a client-side fallback token.
+ *
+ * Returns `{ sessionId, renewError }`:
+ * - On full success: `{ sessionId: '<new token>', renewError: null }`
+ * - If clearing succeeded but session renewal failed: `{ sessionId: null, renewError: Error }`
+ *   so the caller can clear stale UI state and show the failure clearly.
+ */
+export async function clearAndRenewAISession(sessionId, deps = {}) {
+  const clearFn = deps.clearFn || clearAIProviderConfiguration
+  const createFn = deps.createFn || createAISession
+
+  if (sessionId) {
+    await clearFn(sessionId)
+  }
+
+  try {
+    // Share the single in-flight session-creation slot with ensureServerSession()
+    // so concurrent creation and reset cannot create competing tokens.
+    const nextSessionId = await ensureServerSession(null, undefined, { createFn })
+    if (!nextSessionId) {
+      return {
+        sessionId: null,
+        renewError: new Error(
+          'Configuration was cleared, but a new session token could not be issued. Please ensure the backend is running.'
+        ),
+      }
+    }
+    return { sessionId: nextSessionId, renewError: null }
+  } catch (err) {
+    return {
+      sessionId: null,
+      renewError: err instanceof Error
+        ? err
+        : new Error('Configuration was cleared, but a new session token could not be issued.'),
+    }
+  }
+}
+
 /**
  * Retrieve the current masked AI provider configuration for a session.
  * Transports session ID via X-Session-ID header to avoid query parameter exposure.
  * GET /config/current
  */
-export async function getCurrentAIProviderConfiguration(sessionId) {
-  const headers = {}
-  if (sessionId) {
-    headers['X-Session-ID'] = String(sessionId).trim()
+export async function getCurrentAIProviderConfiguration(sessionId, onSessionIdChange) {
+  const activeSessionId = await ensureServerSession(sessionId, onSessionIdChange)
+  const headers = {
+    'X-Session-ID': activeSessionId,
   }
 
   try {

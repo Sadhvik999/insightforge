@@ -18,8 +18,8 @@ import {
 import {
   testAIProviderConnection,
   saveAIProviderConfiguration,
-  clearAIProviderConfiguration,
-  createAISession,
+  clearAndRenewAISession,
+  ensureServerSession,
 } from '../api/client'
 
 const PROVIDER_DEFAULTS = {
@@ -70,6 +70,7 @@ export default function SettingsPanel({
   sessionId,
   activeConfig = {},
   onConfigSaved,
+  onSessionIdChange,
 }) {
   const currentProvider = activeConfig.provider || 'ollama'
 
@@ -133,18 +134,7 @@ export default function SettingsPanel({
     setIsTesting(true)
 
     try {
-      let activeSessionId = sessionId
-      if (!activeSessionId) {
-        activeSessionId = await createAISession().catch(() => null)
-      }
-
-      if (!activeSessionId) {
-        setTestResult({
-          success: false,
-          message: 'Unable to establish an authoritative server session. Please ensure the backend is running.',
-        })
-        return
-      }
+      const activeSessionId = await ensureServerSession(sessionId, onSessionIdChange)
 
       const res = await testAIProviderConnection({
         sessionId: activeSessionId,
@@ -195,23 +185,11 @@ export default function SettingsPanel({
       return
     }
 
-    let activeSessionId = sessionId
-    if (!activeSessionId) {
-      activeSessionId = await createAISession().catch(() => null)
-    }
-
-    if (!activeSessionId) {
-      setSaveResult({
-        success: false,
-        message: 'No active session token could be issued. Please ensure the backend is running.',
-      })
-      return
-    }
-
     setIsSaving(true)
     setSaveResult(null)
 
     try {
+      const activeSessionId = await ensureServerSession(sessionId, onSessionIdChange)
       const res = await saveAIProviderConfiguration({
         sessionId: activeSessionId,
         provider,
@@ -249,18 +227,22 @@ export default function SettingsPanel({
 
   const handleClearConfiguration = async () => {
     if (isClearing || isSaving || isTesting) return
-    if (!sessionId) return
 
     setIsClearing(true)
     setSaveResult(null)
     setTestResult(null)
 
     try {
-      await clearAIProviderConfiguration(sessionId)
+      const { sessionId: renewedSessionId, renewError } = await clearAndRenewAISession(sessionId)
+
       setProvider('ollama')
       setModel(PROVIDER_DEFAULTS.ollama.defaultModel)
       setBaseUrl(PROVIDER_DEFAULTS.ollama.defaultBaseUrl)
       setApiKey('')
+
+      if (typeof onSessionIdChange === 'function') {
+        onSessionIdChange(renewedSessionId)
+      }
 
       if (typeof onConfigSaved === 'function') {
         onConfigSaved({
@@ -272,10 +254,17 @@ export default function SettingsPanel({
         })
       }
 
-      setSaveResult({
-        success: true,
-        message: 'Configuration reset to default local Ollama.',
-      })
+      if (renewError) {
+        setSaveResult({
+          success: false,
+          message: `Configuration was reset, but starting a new session failed: ${renewError.message}`,
+        })
+      } else {
+        setSaveResult({
+          success: true,
+          message: 'Configuration reset to default local Ollama.',
+        })
+      }
     } catch (err) {
       setSaveResult({
         success: false,
@@ -285,6 +274,18 @@ export default function SettingsPanel({
       setIsClearing(false)
     }
   }
+
+  const defaultOllamaUrl = PROVIDER_DEFAULTS.ollama.defaultBaseUrl.replace(/\/+$/, '').toLowerCase()
+  const normalizedInputBaseUrl = baseUrl.trim().replace(/\/+$/, '').toLowerCase()
+  const normalizedActiveBaseUrl = (activeConfig.baseUrl || '').trim().replace(/\/+$/, '').toLowerCase()
+  const hasCustomOllamaUrl =
+    Boolean(normalizedInputBaseUrl && normalizedInputBaseUrl !== defaultOllamaUrl) ||
+    Boolean(normalizedActiveBaseUrl && normalizedActiveBaseUrl !== defaultOllamaUrl)
+  const canResetToOllama =
+    provider !== 'ollama' ||
+    Boolean(activeConfig.provider && activeConfig.provider !== 'ollama') ||
+    Boolean(activeConfig.hasApiKey) ||
+    hasCustomOllamaUrl
 
   const configs = [
     {
@@ -573,7 +574,7 @@ export default function SettingsPanel({
             <button
               type="button"
               onClick={handleClearConfiguration}
-              disabled={isTesting || isSaving || isClearing || provider === 'ollama'}
+              disabled={isTesting || isSaving || isClearing || !canResetToOllama}
               className="btn-ghost text-slate-400"
               title="Reset configuration to local Ollama defaults"
             >

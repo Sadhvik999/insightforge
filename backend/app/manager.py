@@ -1,7 +1,7 @@
 import json
 import re
 import requests
-from app.llm_client import chat_completion
+from app.llm_client import chat_completion, scrub_secrets
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 MODEL_NAME = "qwen2.5:1.5b"
@@ -19,8 +19,9 @@ def ask_manager(messages, tools, **kwargs):
             session_config=session_config
         )
     except Exception as e:
+        secret = session_config.get("api_key") if isinstance(session_config, dict) else None
         raise RuntimeError(
-            f"Manager could not communicate with AI provider: {e}"
+            f"Manager could not communicate with AI provider: {scrub_secrets(str(e), secret)}"
         )
 CONVERSATIONAL_GREETINGS = {
     "hello", "hi", "hey", "greetings", "thanks", "thank you", "bye", "goodbye", "help"
@@ -256,8 +257,209 @@ def prepare_conversation_history(conversation_history):
             }
             if "tool_name" in message:
                 tool_entry["tool_name"] = message["tool_name"]
+            if "tool_call_id" in message:
+                tool_entry["tool_call_id"] = message["tool_call_id"]
             cleaned_history.append(tool_entry)
     return cleaned_history
+IDENTIFIER_TOKEN_PATTERN = re.compile(
+    r"(?:^|[\s_-])(?:id|identifier|uuid|guid|pk|fk|ssn|ein|tin|zip|zipcode|postal|postcode|phone|phonenumber|mobile|fax|tel|email)(?:$|[\s_-])",
+    re.IGNORECASE
+)
+IDENTIFIER_COMPOUND_PATTERN = re.compile(
+    r"(?:zip\s*code|postal\s*code|phone\s*number|serial\s*number|account\s*number|tracking\s*number)",
+    re.IGNORECASE
+)
+CAMEL_IDENTIFIER_PATTERN = re.compile(r"(?:[a-z0-9]Id|[a-z]ID|_id|-id)$")
+
+MAX_CATEGORY_CARDINALITY_FOR_SAMPLES = 20
+MAX_SAMPLE_VALUES_PER_COLUMN = 10
+MAX_SAMPLE_VALUE_LENGTH = 40
+
+
+def is_identifier_column(column_name, series=None, row_count=0):
+    """
+    Generically detect identifier-like categorical columns by column name
+    (aligned with frontend suggestedQuestions.js) or unique-per-row cardinality.
+    """
+    name = str(column_name).strip()
+    if (
+        IDENTIFIER_TOKEN_PATTERN.search(name)
+        or IDENTIFIER_COMPOUND_PATTERN.search(name)
+        or CAMEL_IDENTIFIER_PATTERN.search(name)
+    ):
+        return True
+
+    if series is not None and row_count >= 5:
+        try:
+            nunique = int(series.nunique(dropna=True))
+            if nunique == row_count:
+                return True
+        except Exception:
+            pass
+
+    return False
+
+
+def _build_dataset_schema(df):
+    """
+    Extract dynamic column type metadata from the active DataFrame.
+    Separates non-identifier grouping columns from identifier columns and
+    includes bounded sample values for low-cardinality grouping columns so
+    models can match mentioned category values to the right column.
+    """
+    try:
+        all_columns = df.columns.tolist()
+        numerical_columns = df.select_dtypes(include="number").columns.tolist()
+        categorical_columns = df.select_dtypes(
+            include=["object", "str", "category", "bool"]
+        ).columns.tolist()
+        row_count = len(df)
+    except Exception:
+        return {
+            "columns": [],
+            "numerical_columns": [],
+            "categorical_columns": [],
+            "grouping_columns": [],
+            "identifier_columns": [],
+            "category_values": {}
+        }
+
+    grouping_columns = []
+    identifier_columns = []
+    category_values = {}
+
+    for col in categorical_columns:
+        series = df[col]
+        if is_identifier_column(col, series=series, row_count=row_count):
+            identifier_columns.append(col)
+        else:
+            grouping_columns.append(col)
+            try:
+                nunique = int(series.nunique(dropna=True))
+                if 1 <= nunique <= MAX_CATEGORY_CARDINALITY_FOR_SAMPLES:
+                    raw_vals = series.dropna().unique()[:MAX_SAMPLE_VALUES_PER_COLUMN]
+                    category_values[col] = [
+                        str(v).strip()[:MAX_SAMPLE_VALUE_LENGTH]
+                        for v in raw_vals
+                        if str(v).strip()
+                    ]
+            except Exception:
+                pass
+
+    return {
+        "columns": all_columns,
+        "numerical_columns": numerical_columns,
+        "categorical_columns": categorical_columns,
+        "grouping_columns": grouping_columns,
+        "identifier_columns": identifier_columns,
+        "category_values": category_values
+    }
+
+
+def _question_mentions_column(question, column_name):
+    """Return True if the user question explicitly mentions a column name (exact or space-separated)."""
+    if not isinstance(question, str) or not column_name:
+        return False
+    q_lower = question.lower()
+    raw = str(column_name).strip().lower()
+    spaced = re.sub(r"[_-]+", " ", raw)
+    return (
+        bool(re.search(rf"\b{re.escape(raw)}\b", q_lower))
+        or bool(re.search(rf"\b{re.escape(spaced)}\b", q_lower))
+    )
+
+
+def _match_unique_category_in_question(question, schema):
+    """
+    Find a single unambiguous (grouping_column, value) pair from low-cardinality
+    non-identifier grouping columns explicitly mentioned in the question.
+    Returns None if zero or multiple candidates match.
+    """
+    if not isinstance(question, str) or not question.strip():
+        return None
+    matches = []
+    seen = set()
+    for col, values in schema.get("category_values", {}).items():
+        if col not in schema.get("grouping_columns", []):
+            continue
+        for val in values:
+            val_str = str(val).strip()
+            if len(val_str) < 2:
+                continue
+            if re.search(rf"(?<!\w){re.escape(val_str)}(?!\w)", question, re.IGNORECASE):
+                key = (col, val_str.lower())
+                if key not in seen:
+                    seen.add(key)
+                    matches.append((col, val_str))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _build_percentage_identifier_error_hint(arguments, question, schema):
+    """
+    Detect when calculate_percentage picks an identifier column with no group_value
+    even though the user did not ask about that identifier column and instead named
+    a unique value from a non-identifier grouping column.
+    Returns a generic actionable hint string, or None when the call is legitimate.
+    """
+    group_col = arguments.get("group_column")
+    group_value = arguments.get("group_value")
+    if group_value is not None:
+        return None
+    if group_col not in schema.get("identifier_columns", []):
+        return None
+    if _question_mentions_column(question, group_col):
+        return None
+
+    matched = _match_unique_category_in_question(question, schema)
+    if matched is None:
+        return None
+
+    matched_col, matched_val = matched
+    return (
+        f"'{group_col}' is an identifier column and no group_value was provided, "
+        f"but the question refers to '{matched_val}' in grouping column '{matched_col}'. "
+        f"Call calculate_percentage with group_column='{matched_col}' and "
+        f"group_value='{matched_val}' (keeping target_column and operation)."
+    )
+
+
+def _build_aggregate_target_error_hint(arguments, error_message, schema):
+    """
+    Build a generic, actionable retry hint when aggregate_data receives a
+    non-numerical target_column for a numeric operation.
+    """
+    if not str(error_message).startswith("Target column must be numerical for "):
+        return None
+
+    numerical_columns = schema.get("numerical_columns", [])
+    categorical_columns = schema.get("categorical_columns", [])
+    bad_target = arguments.get("target_column")
+    operation = arguments.get("operation") or "aggregation"
+
+    if not numerical_columns:
+        return (
+            f"This dataset has no numerical columns for '{operation}'. "
+            "Use operation='count' or explain that no numerical column is available."
+        )
+
+    num_list = ", ".join(numerical_columns)
+    cat_list = ", ".join(categorical_columns)
+    group_guidance = (
+        f"set group_column to '{bad_target}'"
+        if isinstance(bad_target, str) and bad_target in categorical_columns
+        else (
+            f"set group_column to a categorical column ({cat_list})"
+            if categorical_columns
+            else "omit group_column for an overall metric"
+        )
+    )
+    return (
+        f"'{bad_target}' is not numerical and cannot be used as target_column for '{operation}'. "
+        f"For grouped or ranking questions, {group_guidance} and set target_column to a numerical "
+        f"column ({num_list}). Retry aggregate_data with the corrected arguments."
+    )
+
+
 def run_manager(
     df,
     question,
@@ -278,6 +480,7 @@ def run_manager(
         raise ValueError(
             "Maximum tool calls must be a positive integer."
         )
+    dataset_schema = _build_dataset_schema(df)
     system_message = {
         "role": "system",
         "content": (
@@ -294,6 +497,17 @@ def run_manager(
             "analytical tool and also call visualize_data. "
             "When the user asks for multiple numerical metrics (such as total sales and total profit, "
             "or average sales and average profit), you MUST execute aggregate_data for each requested metric. "
+            "For grouped or ranking questions asking which category/group has the highest or lowest "
+            "total, average, min, or max of a metric, call aggregate_data with group_column set to the "
+            "categorical column and target_column set to the numerical column. "
+            "Never pass a categorical column as target_column for sum, mean, min, or max. "
+            "For percentage, share-of-total, or follow-up questions asking to divide a group's total or count "
+            "by the overall total and multiply by 100, call calculate_percentage with group_column, "
+            "target_column, operation ('sum' or 'count'), and optional group_value instead of repeating aggregate_data. "
+            "When choosing group_column, prefer grouping_columns and match any mentioned value against "
+            "category_values to select the right column and set group_value; use identifier_columns only "
+            "when the user explicitly asks about an identifier value or per-ID breakdown. "
+            f"Dataset schema: {json.dumps(dataset_schema)}. "
             "You are strictly prohibited from stating or claiming that a chart, plot, "
             "or calculation was created or completed unless the corresponding tool "
             "was actually executed during the current turn. "
@@ -336,6 +550,7 @@ def run_manager(
     limit_reached = False
     retries = 0
     max_retries = 1
+    pending_retry_hint = None
 
 
     # Intent-aware tool selection
@@ -404,6 +619,23 @@ def run_manager(
                 messages.append(message)
                 final_message = "The AI could not execute any valid analysis tools."
                 break
+            if (
+                active_tools
+                and not tool_results
+                and pending_retry_hint
+                and retries < max_retries
+            ):
+                retries += 1
+                nudge = pending_retry_hint
+                pending_retry_hint = None
+                messages.append(message)
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        f"Do not ask the user to retry. {nudge}"
+                    )
+                })
+                continue
             final_message = message.get("content", "")
             messages.append(message)
             break
@@ -435,30 +667,56 @@ def run_manager(
             else:
                 executed_calls.add(call_signature)
                 try:
-                    result = tool_executor(
-                        df,
-                        tool_call
+                    id_hint = (
+                        _build_percentage_identifier_error_hint(arguments, question, dataset_schema)
+                        if function_name == "calculate_percentage"
+                        else None
                     )
-                    if function_name == "visualize_data" and not is_valid_visualization_result(result):
+                    if id_hint:
                         tool_output = {
                             "success": False,
-                            "error": "Visualization failed: figure was missing or empty."
+                            "error": (
+                                f"Identifier column '{arguments.get('group_column')}' "
+                                "selected without group_value for a category-level percentage question."
+                            ),
+                            "hint": id_hint
                         }
+                        pending_retry_hint = id_hint
                     else:
-                        tool_output = {
-                            "success": True,
-                            "result": result
-                        }
-                        tool_results.append({
-                            "tool": function_name,
-                            "arguments": arguments,
-                            "results": result
-                        })
+                        result = tool_executor(
+                            df,
+                            tool_call
+                        )
+                        if function_name == "visualize_data" and not is_valid_visualization_result(result):
+                            tool_output = {
+                                "success": False,
+                                "error": "Visualization failed: figure was missing or empty."
+                            }
+                        else:
+                            tool_output = {
+                                "success": True,
+                                "result": result
+                            }
+                            tool_results.append({
+                                "tool": function_name,
+                                "arguments": arguments,
+                                "results": result
+                            })
+                            pending_retry_hint = None
                 except (ValueError, TypeError, KeyError) as e:
                     tool_output = {
                         "success": False,
                         "error": str(e)
                     }
+                    if function_name == "aggregate_data":
+                        hint = _build_aggregate_target_error_hint(
+                            arguments,
+                            str(e),
+                            dataset_schema
+                        )
+                        if hint:
+                            tool_output["hint"] = hint
+                            pending_retry_hint = hint
             llm_tool_output = _sanitize_recursive(tool_output)
             if function_name == "aggregate_data" and isinstance(tool_output.get("result"), list):
                 target_col = arguments.get("target_column") or arguments.get("group_column")
@@ -486,14 +744,17 @@ def run_manager(
                         "success": tool_output.get("success", True),
                         "result": renamed_records
                     }
-            messages.append({
+            tool_message = {
                 "role": "tool",
                 "tool_name": function_name,
                 "content": json.dumps(
                     llm_tool_output,
                     default=str
                 )
-            })
+            }
+            if tool_call.get("id"):
+                tool_message["tool_call_id"] = tool_call["id"]
+            messages.append(tool_message)
         if limit_reached:
             break
     viz_executed = has_valid_visualization(tool_results)

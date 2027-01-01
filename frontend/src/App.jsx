@@ -16,7 +16,7 @@ import AnalystPanel from './components/AnalystPanel'
 import VisualizationPanel from './components/VisualizationPanel'
 import DataCleaningPanel from './components/DataCleaningPanel'
 import SettingsPanel from './components/SettingsPanel'
-import { createAISession } from './api/client'
+import { ensureServerSession } from './api/client'
 
 import './App.css'
 
@@ -27,10 +27,11 @@ export default function App() {
   // Authoritative server-issued cryptographically random session token (null until issued)
   const [aiSessionId, setAiSessionId] = useState(null)
 
-  // Register or obtain authoritative server-side session token on mount
+  // Register or obtain authoritative server-side session token on mount,
+  // sharing any in-flight request with child panels to prevent duplicate sessions.
   useEffect(() => {
     let isMounted = true
-    createAISession().then((id) => {
+    ensureServerSession(null, (id) => {
       if (isMounted && id) {
         setAiSessionId(id)
       }
@@ -128,6 +129,8 @@ export default function App() {
               {/* Upload Dropzone */}
               <UploadZone
                 dataset={dataset}
+                sessionId={aiSessionId}
+                onSessionIdChange={setAiSessionId}
                 onDatasetLoaded={handleDatasetLoaded}
                 onDatasetCleared={handleDatasetCleared}
               />
@@ -197,6 +200,7 @@ export default function App() {
                   conversationId={conversationId}
                   onConversationIdChange={setConversationId}
                   sessionId={aiSessionId}
+                  onSessionIdChange={setAiSessionId}
                   messages={chatMessages}
                   onMessagesChange={setChatMessages}
                   onFigureGenerated={setLatestFigure}
@@ -210,6 +214,8 @@ export default function App() {
             <div className="tab-view-flow">
               <UploadZone
                 dataset={dataset}
+                sessionId={aiSessionId}
+                onSessionIdChange={setAiSessionId}
                 onDatasetLoaded={handleDatasetLoaded}
                 onDatasetCleared={handleDatasetCleared}
               />
@@ -228,6 +234,7 @@ export default function App() {
                   conversationId={conversationId}
                   onConversationIdChange={setConversationId}
                   sessionId={aiSessionId}
+                  onSessionIdChange={setAiSessionId}
                   messages={chatMessages}
                   onMessagesChange={setChatMessages}
                   onFigureGenerated={setLatestFigure}
@@ -241,6 +248,8 @@ export default function App() {
             <div className="tab-view-flow">
               <DataCleaningPanel
                 dataset={dataset}
+                sessionId={aiSessionId}
+                onSessionIdChange={setAiSessionId}
                 cleaningResult={cleaningResult}
                 onCleaningResultChange={setCleaningResult}
                 onNavigateToOverview={() => setActiveTab('overview')}
@@ -253,6 +262,7 @@ export default function App() {
               <SettingsPanel
                 sessionId={aiSessionId}
                 activeConfig={aiConfig}
+                onSessionIdChange={setAiSessionId}
                 onConfigSaved={(saved) => {
                   setAiConfig(saved)
                   if (saved.session_id) {

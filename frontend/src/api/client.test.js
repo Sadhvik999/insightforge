@@ -1,10 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  inspectDataset,
   cleanDataset,
   downloadCleanedDataset,
   analyzeDataset,
   createAISession,
+  ensureServerSession,
+  clearAndRenewAISession,
   testAIProviderConnection,
   saveAIProviderConfiguration,
   clearAIProviderConfiguration,
@@ -464,42 +467,127 @@ test('analyzeDataset - includes session_id in FormData when provided', async () 
   }
 })
 
-test('analyzeDataset - auto-retries without stale session token on 400 unissued session error', async () => {
+test('analyzeDataset - does not retry unauthenticated on 400 or 401 session errors', async () => {
   const originalFetch = globalThis.fetch
   let calls = 0
-  let secondCallSessionId = undefined
 
-  globalThis.fetch = async (url, options) => {
+  globalThis.fetch = async () => {
     calls++
-    if (calls === 1) {
-      return {
-        ok: false,
-        status: 400,
-        json: async () => ({
-          detail: 'Invalid or unissued session token. Please obtain a valid session from /config/session.',
-        }),
-      }
-    }
-    secondCallSessionId = options.body.get('session_id')
     return {
-      ok: true,
-      status: 200,
+      ok: false,
+      status: calls === 1 ? 400 : 401,
       json: async () => ({
-        text: 'Visualization produced',
-        conversation_id: 'conv-retry-1',
+        detail: 'Invalid or unissued session token. Please obtain a valid session from /config/session.',
       }),
     }
   }
 
   try {
-    const res = await analyzeDataset({
-      question: 'Plot sales distribution',
-      sessionId: 'stale-token-1234',
-    })
+    await assert.rejects(
+      () =>
+        analyzeDataset({
+          question: 'Plot sales distribution',
+          sessionId: 'stale-token-1234',
+        }),
+      (err) => err.status === 400 && /Invalid or unissued session token/.test(err.message)
+    )
+    assert.equal(calls, 1)
 
+    await assert.rejects(
+      () =>
+        analyzeDataset({
+          question: 'Plot sales distribution',
+          sessionId: 'stale-token-1234',
+        }),
+      (err) => err.status === 401 && /Invalid or unissued session token/.test(err.message)
+    )
     assert.equal(calls, 2)
-    assert.equal(secondCallSessionId, null)
-    assert.equal(res.conversation_id, 'conv-retry-1')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('ensureServerSession + analyzeDataset - obtains/reuses/deduplicates session and blocks analyze on failure', async () => {
+  const originalFetch = globalThis.fetch
+  let sessionCalls = 0
+  let analyzeCalls = 0
+  let lastAnalyzeHeader = null
+  let lastAnalyzeFormSession = null
+  let resolveSession = null
+  let appSessionId = null
+  const setAppSession = (id) => {
+    appSessionId = id
+  }
+
+  globalThis.fetch = async (url, options = {}) => {
+    if (url.endsWith('/config/session')) {
+      sessionCalls += 1
+      return new Promise((resolve) => {
+        resolveSession = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ session_id: 'analyst-shared-session-42' }),
+          })
+      })
+    }
+    if (url.endsWith('/analyze')) {
+      analyzeCalls += 1
+      lastAnalyzeHeader = options.headers?.['X-Session-ID'] || null
+      lastAnalyzeFormSession = options.body?.get('session_id') || null
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ summary: 'OK', conversation_id: 'conv-shared' }),
+      }
+    }
+    throw new Error(`Unexpected URL: ${url}`)
+  }
+
+  try {
+    // 1. Concurrent session creation (e.g. App mount + AnalystPanel submit) deduplicates to 1 call
+    const pOther = ensureServerSession(appSessionId, setAppSession)
+    const pAnalyst = ensureServerSession(appSessionId, setAppSession)
+    assert.equal(sessionCalls, 1)
+    resolveSession()
+    const [otherId, analystId] = await Promise.all([pOther, pAnalyst])
+    assert.equal(otherId, 'analyst-shared-session-42')
+    assert.equal(analystId, 'analyst-shared-session-42')
+    assert.equal(appSessionId, 'analyst-shared-session-42')
+
+    const res1 = await analyzeDataset({ question: 'Summary', sessionId: analystId })
+    assert.equal(res1.conversation_id, 'conv-shared')
+    assert.equal(lastAnalyzeHeader, 'analyst-shared-session-42')
+    assert.equal(lastAnalyzeFormSession, 'analyst-shared-session-42')
+
+    // 2. Subsequent analyze reuses existing session without calling /config/session again
+    const reusedId = await ensureServerSession(appSessionId, setAppSession)
+    assert.equal(reusedId, 'analyst-shared-session-42')
+    assert.equal(sessionCalls, 1)
+    await analyzeDataset({ question: 'Follow-up', conversationId: 'conv-shared', sessionId: reusedId })
+    assert.equal(analyzeCalls, 2)
+    assert.equal(lastAnalyzeHeader, 'analyst-shared-session-42')
+
+    // 3. Failed session creation prevents /analyze from being called
+    appSessionId = null
+    globalThis.fetch = async (url) => {
+      if (url.endsWith('/config/session')) {
+        return { ok: false, status: 503, json: async () => ({ detail: 'Capacity reached' }) }
+      }
+      analyzeCalls += 1
+      throw new Error('/analyze must not be called when session creation fails')
+    }
+
+    const beforeFailAnalyzeCount = analyzeCalls
+    await assert.rejects(
+      async () => {
+        const sid = await ensureServerSession(appSessionId, setAppSession)
+        await analyzeDataset({ question: 'Blocked', sessionId: sid })
+      },
+      (err) => err.status === 503 && /Capacity reached/.test(err.message)
+    )
+    assert.equal(analyzeCalls, beforeFailAnalyzeCount)
+    assert.equal(appSessionId, null)
   } finally {
     globalThis.fetch = originalFetch
   }
@@ -778,7 +866,7 @@ test('getCurrentAIProviderConfiguration - transmits session_id via X-Session-ID 
   }
 })
 
-test('createAISession - requests cryptographically random session from backend and falls back to CSPRNG', async () => {
+test('createAISession - requests cryptographically random session from backend and rejects on failure without fake fallback', async () => {
   const originalFetch = globalThis.fetch
 
   globalThis.fetch = async (url, options) => {
@@ -796,7 +884,498 @@ test('createAISession - requests cryptographically random session from backend a
   try {
     const sessionId = await createAISession()
     assert.equal(sessionId, 'a1b2c3d4e5f60718293a4b5c6d7e8f90')
+
+    // Backend error must throw instead of generating a fake client-side token
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 429,
+      json: async () => ({ detail: 'Too many session creation requests.' }),
+    })
+    await assert.rejects(
+      () => createAISession(),
+      (err) => err.status === 429 && /Too many session creation requests/.test(err.message)
+    )
+
+    // Network failure must throw instead of generating a fake client-side token
+    globalThis.fetch = async () => {
+      throw new TypeError('Failed to fetch')
+    }
+    await assert.rejects(
+      () => createAISession(),
+      /Backend Unavailable/
+    )
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+test('inspectDataset - sends X-Session-ID header and rejects missing session', async () => {
+  const originalFetch = globalThis.fetch
+  const file = new File(['City,Sales\nDelhi,500\n'], 'sales.csv', { type: 'text/csv' })
+  let captured = null
+
+  globalThis.fetch = async (url, options) => {
+    captured = { url, options }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ rows: 1, columns: 2, column_names: ['City', 'Sales'] }),
+    }
+  }
+
+  try {
+    // Missing sessionId must fail loudly before making an anonymous request
+    await assert.rejects(
+      () => inspectDataset(file),
+      /session token is required/i
+    )
+    assert.equal(captured, null)
+
+    // Valid sessionId is transmitted via X-Session-ID header
+    const report = await inspectDataset(file, { sessionId: 'sess-inspect-123456' })
+    assert.equal(report.rows, 1)
+    assert.match(captured.url, /\/inspect$/)
+    assert.equal(captured.options.method, 'POST')
+    assert.equal(captured.options.headers['X-Session-ID'], 'sess-inspect-123456')
+    assert.ok(captured.options.body instanceof FormData)
+
+    // Backend 401 is surfaced cleanly
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 401,
+      json: async () => ({ detail: 'Invalid or expired session token.' }),
+    })
+    await assert.rejects(
+      () => inspectDataset(file, { sessionId: 'expired-token-123456' }),
+      (err) => err.status === 401 && /Invalid or expired session token/.test(err.message)
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('clearAndRenewAISession - clears old session, renews server token, and subsequent calls use renewed token', async () => {
+  const originalFetch = globalThis.fetch
+  const calls = []
+
+  globalThis.fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method, headers: options.headers || {} })
+    if (url.endsWith('/config/clear')) {
+      return { ok: true, status: 200, json: async () => ({ success: true, cleared: true }) }
+    }
+    if (url.endsWith('/config/session')) {
+      return { ok: true, status: 200, json: async () => ({ session_id: 'renewed-token-99999999' }) }
+    }
+    if (url.endsWith('/inspect')) {
+      return { ok: true, status: 200, json: async () => ({ rows: 1, columns: 1 }) }
+    }
+    if (url.endsWith('/clean')) {
+      return { ok: true, status: 200, json: async () => ({ cleaned_rows: 1 }) }
+    }
+    if (url.endsWith('/analyze')) {
+      return { ok: true, status: 200, json: async () => ({ summary: 'ok', conversation_id: 'conv-1' }) }
+    }
+    throw new Error(`Unexpected URL: ${url}`)
+  }
+
+  try {
+    const result = await clearAndRenewAISession('old-token-11111111')
+    assert.equal(result.renewError, null)
+    assert.equal(result.sessionId, 'renewed-token-99999999')
+    assert.equal(calls[0].url.endsWith('/config/clear'), true)
+    assert.equal(calls[0].headers['X-Session-ID'], 'old-token-11111111')
+    assert.equal(calls[1].url.endsWith('/config/session'), true)
+
+    const csvFile = new File(['a\n1\n'], 'data.csv', { type: 'text/csv' })
+    await inspectDataset(csvFile, { sessionId: result.sessionId })
+    await cleanDataset(csvFile, { sessionId: result.sessionId })
+    await analyzeDataset({ question: 'Summary', file: csvFile, sessionId: result.sessionId })
+
+    assert.equal(calls[2].headers['X-Session-ID'], 'renewed-token-99999999')
+    assert.equal(calls[3].headers['X-Session-ID'], 'renewed-token-99999999')
+    assert.equal(calls[4].headers['X-Session-ID'], 'renewed-token-99999999')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('clearAndRenewAISession - reports renewal failure cleanly without generating a fake token', async () => {
+  const result = await clearAndRenewAISession('old-token-22222222', {
+    clearFn: async (sid) => {
+      assert.equal(sid, 'old-token-22222222')
+    },
+    createFn: async () => {
+      throw new Error('Backend Unavailable')
+    },
+  })
+  assert.equal(result.sessionId, null)
+  assert.ok(result.renewError instanceof Error)
+  assert.match(result.renewError.message, /Backend Unavailable/)
+
+  // If clearing itself fails, reject before attempting to create a replacement session
+  let createCalled = false
+  await assert.rejects(
+    () =>
+      clearAndRenewAISession('old-token-33333333', {
+        clearFn: async () => {
+          throw new Error('Clear failed')
+        },
+        createFn: async () => {
+          createCalled = true
+          return 'should-not-happen'
+        },
+      }),
+    /Clear failed/
+  )
+  assert.equal(createCalled, false)
+})
+
+test('ensureServerSession - creates once when null, propagates via callback, and reuses across clean/download/test', async () => {
+  const originalFetch = globalThis.fetch
+  let sessionCreations = 0
+  let appSessionId = null
+  const onSessionIdChange = (id) => {
+    appSessionId = id
+  }
+  const seenHeaders = []
+
+  globalThis.fetch = async (url, options = {}) => {
+    seenHeaders.push({ url, sessionHeader: options.headers?.['X-Session-ID'] || null })
+    if (url.endsWith('/config/session')) {
+      sessionCreations += 1
+      return { ok: true, status: 200, json: async () => ({ session_id: 'shared-server-session-01' }) }
+    }
+    if (url.endsWith('/clean')) {
+      return { ok: true, status: 200, json: async () => ({ download_id: 'dl-123', download_filename: 'out.csv' }) }
+    }
+    if (url.includes('/clean/download/')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'attachment; filename="out.csv"' },
+        blob: async () => new Blob(['a\n1\n'], { type: 'text/csv' }),
+      }
+    }
+    if (url.endsWith('/config/test')) {
+      return { ok: true, status: 200, json: async () => ({ success: true, message: 'OK' }) }
+    }
+    throw new Error(`Unexpected URL: ${url}`)
+  }
+
+  try {
+    const csvFile = new File(['a\n1\n'], 'data.csv', { type: 'text/csv' })
+
+    // 1. First operation (clean) when appSessionId is null creates and propagates session
+    const s1 = await ensureServerSession(appSessionId, onSessionIdChange)
+    await cleanDataset(csvFile, { sessionId: s1 })
+    assert.equal(appSessionId, 'shared-server-session-01')
+    assert.equal(sessionCreations, 1)
+
+    // 2. Subsequent operations (download, test connection, repeat clean) reuse exact same session
+    const s2 = await ensureServerSession(appSessionId, onSessionIdChange)
+    await downloadCleanedDataset('dl-123', 'out.csv', { sessionId: s2 })
+
+    const s3 = await ensureServerSession(appSessionId, onSessionIdChange)
+    await testAIProviderConnection({ sessionId: s3, provider: 'ollama', model: 'qwen2.5:1.5b' })
+
+    assert.equal(s1, 'shared-server-session-01')
+    assert.equal(s2, 'shared-server-session-01')
+    assert.equal(s3, 'shared-server-session-01')
+    assert.equal(sessionCreations, 1)
+
+    assert.equal(seenHeaders[1].sessionHeader, 'shared-server-session-01')
+    assert.equal(seenHeaders[2].sessionHeader, 'shared-server-session-01')
+    assert.equal(seenHeaders[3].sessionHeader, 'shared-server-session-01')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('ensureServerSession - surfaces session creation failures without updating state or faking a token', async () => {
+  let callbackCalled = false
+  await assert.rejects(
+    () =>
+      ensureServerSession(
+        null,
+        () => {
+          callbackCalled = true
+        },
+        {
+          createFn: async () => {
+            throw new Error('Backend Unavailable')
+          },
+        }
+      ),
+    /Backend Unavailable/
+  )
+  assert.equal(callbackCalled, false)
+
+  await assert.rejects(
+    () =>
+      ensureServerSession(
+        null,
+        () => {
+          callbackCalled = true
+        },
+        {
+          createFn: async () => null,
+        }
+      ),
+    /authoritative server session/i
+  )
+  assert.equal(callbackCalled, false)
+})
+
+test('ensureServerSession - concurrent calls share one in-flight request, notify once per listener, and allow retry after failure', async () => {
+  let createCalls = 0
+  let resolveCreate = null
+  const updatedValues = []
+  const sharedSetter = (id) => updatedValues.push(id)
+
+  const slowCreate = () => {
+    createCalls += 1
+    return new Promise((resolve) => {
+      resolveCreate = resolve
+    })
+  }
+
+  const distinctUpdates = []
+  const p1 = ensureServerSession(null, sharedSetter, { createFn: slowCreate })
+  const p2 = ensureServerSession(null, sharedSetter, { createFn: slowCreate })
+  const p3 = ensureServerSession(null, (id) => distinctUpdates.push(id), { createFn: slowCreate })
+
+  assert.equal(createCalls, 1)
+  resolveCreate('concurrent-session-abc')
+
+  const [s1, s2, s3] = await Promise.all([p1, p2, p3])
+  assert.equal(s1, 'concurrent-session-abc')
+  assert.equal(s2, 'concurrent-session-abc')
+  assert.equal(s3, 'concurrent-session-abc')
+  // Shared setter deduplicated and invoked exactly once; distinct listener also receives the same ID
+  assert.deepEqual(updatedValues, ['concurrent-session-abc'])
+  assert.deepEqual(distinctUpdates, ['concurrent-session-abc'])
+
+  // Existing session is reused without calling createFn again
+  const reused = await ensureServerSession('existing-session-xyz', sharedSetter, {
+    createFn: () => {
+      throw new Error('Should not create when session exists')
+    },
+  })
+  assert.equal(reused, 'existing-session-xyz')
+
+  // Concurrent failure rejects all waiters without calling listener, and clears in-flight state for retry
+  let failAttempts = 0
+  let rejectFirst = null
+  const failThenSucceed = () => {
+    failAttempts += 1
+    if (failAttempts === 1) {
+      return new Promise((_, reject) => {
+        rejectFirst = reject
+      })
+    }
+    return Promise.resolve('retried-session-123')
+  }
+
+  const failedUpdates = []
+  const fp1 = ensureServerSession(null, (id) => failedUpdates.push(id), { createFn: failThenSucceed })
+  const fp2 = ensureServerSession(null, (id) => failedUpdates.push(id), { createFn: failThenSucceed })
+  assert.equal(failAttempts, 1)
+  rejectFirst(new Error('Network down'))
+
+  await assert.rejects(() => fp1, /Network down/)
+  await assert.rejects(() => fp2, /Network down/)
+  assert.deepEqual(failedUpdates, [])
+
+  // Independent retry after failure succeeds cleanly with a fresh request
+  const retriedUpdates = []
+  const retried = await ensureServerSession(null, (id) => retriedUpdates.push(id), {
+    createFn: failThenSucceed,
+  })
+  assert.equal(failAttempts, 2)
+  assert.equal(retried, 'retried-session-123')
+  assert.deepEqual(retriedUpdates, ['retried-session-123'])
+})
+
+test('ensureServerSession - mount/remount guard skips state update after unmount while reusing in-flight request', async () => {
+  let createCalls = 0
+  let resolveMount = null
+  const createOnce = () => {
+    createCalls += 1
+    return new Promise((resolve) => {
+      resolveMount = resolve
+    })
+  }
+
+  let firstMounted = true
+  let secondMounted = true
+  const stateUpdates = []
+
+  const pMount1 = ensureServerSession(
+    null,
+    (id) => {
+      if (firstMounted && id) stateUpdates.push(`mount1:${id}`)
+    },
+    { createFn: createOnce }
+  )
+
+  // Simulate React StrictMode unmount followed by remount while request is in flight
+  firstMounted = false
+  const pMount2 = ensureServerSession(
+    null,
+    (id) => {
+      if (secondMounted && id) stateUpdates.push(`mount2:${id}`)
+    },
+    { createFn: createOnce }
+  )
+
+  assert.equal(createCalls, 1)
+  resolveMount('strictmode-session-777')
+  const [r1, r2] = await Promise.all([pMount1, pMount2])
+
+  assert.equal(r1, 'strictmode-session-777')
+  assert.equal(r2, 'strictmode-session-777')
+  assert.deepEqual(stateUpdates, ['mount2:strictmode-session-777'])
+})
+
+test('ensureServerSession + inspectDataset - upload reuses App in-flight session without creating a second token', async () => {
+  const originalFetch = globalThis.fetch
+  let sessionRequests = 0
+  let inspectSessionHeader = null
+  let resolveSessionFetch = null
+  let appSessionId = null
+
+  globalThis.fetch = async (url, options = {}) => {
+    if (url.endsWith('/config/session')) {
+      sessionRequests += 1
+      return new Promise((resolve) => {
+        resolveSessionFetch = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ session_id: 'shared-mount-upload-token' }),
+          })
+      })
+    }
+    if (url.endsWith('/inspect')) {
+      inspectSessionHeader = options.headers?.['X-Session-ID'] || null
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ rows: 2, columns: 1, column_names: ['a'] }),
+      }
+    }
+    throw new Error(`Unexpected URL: ${url}`)
+  }
+
+  try {
+    const appMountPromise = ensureServerSession(null, (id) => {
+      appSessionId = id
+    })
+    const uploadSessionPromise = ensureServerSession(null, (id) => {
+      appSessionId = id
+    })
+
+    assert.equal(sessionRequests, 1)
+    resolveSessionFetch()
+
+    const [mountId, uploadId] = await Promise.all([appMountPromise, uploadSessionPromise])
+    assert.equal(mountId, 'shared-mount-upload-token')
+    assert.equal(uploadId, 'shared-mount-upload-token')
+    assert.equal(appSessionId, 'shared-mount-upload-token')
+
+    const csvFile = new File(['a\n1\n2\n'], 'upload.csv', { type: 'text/csv' })
+    const report = await inspectDataset(csvFile, { sessionId: uploadId })
+    assert.equal(report.rows, 2)
+    assert.equal(inspectSessionHeader, 'shared-mount-upload-token')
+    assert.equal(sessionRequests, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('clearAndRenewAISession + ensureServerSession - deduplicates concurrent creation and reset in both orders', async () => {
+  // Direction A: ensureServerSession starts first, clearAndRenewAISession runs concurrently
+  let createCallsA = 0
+  let resolveA = null
+  const updatesA = []
+  const createA = () => {
+    createCallsA += 1
+    return new Promise((resolve) => {
+      resolveA = resolve
+    })
+  }
+
+  const pEnsureA = ensureServerSession(null, (id) => updatesA.push(id), { createFn: createA })
+  const pResetA = clearAndRenewAISession('old-session-a', {
+    clearFn: async () => {},
+    createFn: createA,
+  })
+  // Allow clearFn microtask to reach ensureServerSession
+  await Promise.resolve()
+  assert.equal(createCallsA, 1)
+  resolveA('shared-reset-token-A')
+
+  const [ensuredA, resetResultA] = await Promise.all([pEnsureA, pResetA])
+  assert.equal(ensuredA, 'shared-reset-token-A')
+  assert.equal(resetResultA.renewError, null)
+  assert.equal(resetResultA.sessionId, 'shared-reset-token-A')
+  assert.deepEqual(updatesA, ['shared-reset-token-A'])
+
+  // Direction B: clearAndRenewAISession starts renewal first, ensureServerSession joins it
+  let createCallsB = 0
+  let resolveB = null
+  const updatesB = []
+  const createB = () => {
+    createCallsB += 1
+    return new Promise((resolve) => {
+      resolveB = resolve
+    })
+  }
+
+  const pResetB = clearAndRenewAISession('old-session-b', {
+    clearFn: async () => {},
+    createFn: createB,
+  })
+  await Promise.resolve()
+  const pEnsureB = ensureServerSession(null, (id) => updatesB.push(id), { createFn: createB })
+  assert.equal(createCallsB, 1)
+  resolveB('shared-reset-token-B')
+
+  const [resetResultB, ensuredB] = await Promise.all([pResetB, pEnsureB])
+  assert.equal(resetResultB.renewError, null)
+  assert.equal(resetResultB.sessionId, 'shared-reset-token-B')
+  assert.equal(ensuredB, 'shared-reset-token-B')
+  assert.deepEqual(updatesB, ['shared-reset-token-B'])
+
+  // Direction C: renewal failure rejects concurrent waiter, notifies no listener, allows retry
+  let failOnce = 0
+  let rejectC = null
+  const updatesC = []
+  const createC = () => {
+    failOnce += 1
+    if (failOnce === 1) {
+      return new Promise((_, reject) => {
+        rejectC = reject
+      })
+    }
+    return Promise.resolve('recovered-token-C')
+  }
+
+  const pResetC = clearAndRenewAISession('old-session-c', {
+    clearFn: async () => {},
+    createFn: createC,
+  })
+  await Promise.resolve()
+  const pEnsureC = ensureServerSession(null, (id) => updatesC.push(id), { createFn: createC })
+  rejectC(new Error('Renewal unavailable'))
+
+  const resetResultC = await pResetC
+  assert.equal(resetResultC.sessionId, null)
+  assert.match(resetResultC.renewError.message, /Renewal unavailable/)
+  await assert.rejects(() => pEnsureC, /Renewal unavailable/)
+  assert.deepEqual(updatesC, [])
+
+  const recovered = await ensureServerSession(null, (id) => updatesC.push(id), { createFn: createC })
+  assert.equal(recovered, 'recovered-token-C')
+  assert.deepEqual(updatesC, ['recovered-token-C'])
 })

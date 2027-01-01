@@ -46,7 +46,15 @@ def test_01_default_configuration_requires_no_developer_api_key():
     assert config["model"] == "qwen2.5:1.5b"
     assert config["base_url"] == "http://localhost:11434"
 
-    res = client.get("/config/current")
+    # Unauthenticated GET /config/current must return 401 without revealing default URL or model
+    unauth_res = client.get("/config/current")
+    assert unauth_res.status_code == 401
+    assert "http://localhost:11434" not in unauth_res.text
+    assert "qwen2.5:1.5b" not in unauth_res.text
+
+    # Authenticated fresh session returns default Ollama configuration without a developer key
+    token = issue_session_token()
+    res = client.get("/config/current", headers={"X-Session-ID": token})
     assert res.status_code == 200
     data = res.json()
     assert data["provider"] == "ollama"
@@ -92,7 +100,7 @@ def test_02_missing_credentials_produce_clear_error():
 def test_03_valid_user_credentials_saved_and_passed(monkeypatch):
     captured_request = {}
 
-    def mock_post(url, *args, **kwargs):
+    def mock_post(self, method, url, *args, **kwargs):
         captured_request["url"] = url
         captured_request["json"] = kwargs.get("json")
         captured_request["headers"] = kwargs.get("headers")
@@ -118,7 +126,7 @@ def test_03_valid_user_credentials_saved_and_passed(monkeypatch):
 
         return MockResponse()
 
-    monkeypatch.setattr("requests.post", mock_post)
+    monkeypatch.setattr("requests.Session.request", mock_post)
 
     # Register session token first
     register_session_token("session-alice")
@@ -170,7 +178,7 @@ def test_04_invalid_credentials_produce_clear_error(monkeypatch):
         def json(self):
             return {"error": {"message": "Incorrect API key provided"}}
 
-    monkeypatch.setattr("requests.post", lambda *args, **kwargs: Mock401Response())
+    monkeypatch.setattr("requests.Session.request", lambda *args, **kwargs: Mock401Response())
 
     with pytest.raises(RuntimeError, match="Invalid API key"):
         chat_completion(
@@ -354,10 +362,15 @@ def test_09_session_id_validation_rejects_insecure_arbitrary_ids():
         assert clear_res.status_code == 400
         assert "Invalid session_id" in clear_res.json()["detail"]
 
-        # Rejection in GET /config/current
-        curr_res = client.get(f"/config/current?session_id={bad_id}")
-        assert curr_res.status_code == 400
+        # Rejection in GET /config/current via header
+        curr_res = client.get("/config/current", headers={"X-Session-ID": bad_id})
+        assert curr_res.status_code == 401
         assert "Invalid session_id" in curr_res.json()["detail"]
+
+        # Query-parameter session_id is rejected
+        query_res = client.get(f"/config/current?session_id={bad_id}")
+        assert query_res.status_code == 400
+        assert "query parameter" in query_res.json()["detail"].lower()
 
 
 # --------------------------------------------------------------------------
@@ -409,9 +422,9 @@ def test_11_lazy_session_expiration_purges_credentials():
     assert expired["provider"] == "ollama"
     assert expired["api_key"] is None
 
-    # Subsequent check confirms expired session returns HTTP 400 Bad Request
+    # Subsequent check confirms expired session returns HTTP 401 Unauthorized
     curr = client.get("/config/current", headers={"X-Session-ID": session_id})
-    assert curr.status_code == 400
+    assert curr.status_code == 401
     assert "expired" in curr.json()["detail"].lower() or "unissued" in curr.json()["detail"].lower()
 
 
@@ -508,7 +521,7 @@ def test_15_cors_and_deployment_configuration():
 def test_16_custom_api_configuration_save_and_chat(monkeypatch):
     captured_request = {}
 
-    def mock_post(url, *args, **kwargs):
+    def mock_post(self, method, url, *args, **kwargs):
         captured_request["url"] = url
         captured_request["json"] = kwargs.get("json")
         captured_request["headers"] = kwargs.get("headers")
@@ -534,7 +547,7 @@ def test_16_custom_api_configuration_save_and_chat(monkeypatch):
 
         return MockResponse()
 
-    monkeypatch.setattr("requests.post", mock_post)
+    monkeypatch.setattr("requests.Session.request", mock_post)
 
     user_api_key = "custom-api-token-98765"
     register_session_token("session-custom-user")
@@ -577,7 +590,7 @@ def test_17_custom_api_without_api_key_for_local_proxy(monkeypatch):
     monkeypatch.setenv("ALLOW_LOCAL_CUSTOM_API", "true")
     captured_request = {}
 
-    def mock_post(url, json=None, headers=None, timeout=None, allow_redirects=None):
+    def mock_post(self, method, url, json=None, headers=None, timeout=None, allow_redirects=None, verify=None):
         captured_request["url"] = url
         captured_request["headers"] = headers
 
@@ -601,7 +614,7 @@ def test_17_custom_api_without_api_key_for_local_proxy(monkeypatch):
 
         return MockResponse()
 
-    monkeypatch.setattr("requests.post", mock_post)
+    monkeypatch.setattr("requests.Session.request", mock_post)
 
     register_session_token("session-local-proxy")
     save_res = client.post(
@@ -670,12 +683,12 @@ def test_19_custom_api_connection_verification(monkeypatch):
     token = issue_session_token()
 
     # Test valid connection via GET /models
-    def mock_get_models(url, headers=None, timeout=None, allow_redirects=None):
+    def mock_get_models(self, method, url, headers=None, timeout=None, allow_redirects=None, verify=None):
         class MockRes:
             status_code = 200
         return MockRes()
 
-    monkeypatch.setattr("requests.get", mock_get_models)
+    monkeypatch.setattr("requests.Session.request", mock_get_models)
 
     res = client.post(
         "/config/test",
@@ -808,7 +821,7 @@ def test_22_redirect_and_credential_protection(monkeypatch):
             pass
 
     # 1. Connection verification GET /models rejects redirect
-    monkeypatch.setattr("requests.get", lambda *args, **kwargs: MockRedirectResponse())
+    monkeypatch.setattr("requests.Session.request", lambda *args, **kwargs: MockRedirectResponse())
     verify_res = verify_provider_connection(
         provider="custom",
         base_url="https://93.184.216.34/v1",
@@ -823,8 +836,12 @@ def test_22_redirect_and_credential_protection(monkeypatch):
         status_code = 404
         is_redirect = False
 
-    monkeypatch.setattr("requests.get", lambda *args, **kwargs: Mock404Response())
-    monkeypatch.setattr("requests.post", lambda *args, **kwargs: MockRedirectResponse())
+    def mock_404_then_redirect(self, method, url, *args, **kwargs):
+        if method.upper() == "GET":
+            return Mock404Response()
+        return MockRedirectResponse()
+
+    monkeypatch.setattr("requests.Session.request", mock_404_then_redirect)
 
     fallback_res = verify_provider_connection(
         provider="custom",
@@ -885,7 +902,7 @@ def test_23_authoritative_session_registry_lifecycle():
 
     # 4. Unissued session ID rejected on GET /config/current
     unissued_curr = client.get("/config/current", headers={"X-Session-ID": "unissued-token-99999999"})
-    assert unissued_curr.status_code == 400
+    assert unissued_curr.status_code == 401
 
     # 5. Issued active session returns configuration
     valid_curr = client.get("/config/current", headers={"X-Session-ID": issued_id})
@@ -900,7 +917,7 @@ def test_23_authoritative_session_registry_lifecycle():
 
     # 7. Cleared session token is now unissued and rejected
     post_clear_res = client.get("/config/current", headers={"X-Session-ID": issued_id})
-    assert post_clear_res.status_code == 400
+    assert post_clear_res.status_code == 401
     assert "Invalid or unissued" in post_clear_res.json()["detail"]
 
 
@@ -941,16 +958,15 @@ def test_24_session_transport_via_header():
     # The analyze endpoint processes the request with the session
     assert analyze_res.status_code in [200, 503]  # 503 if provider mock not active, but auth passed
 
-    # 3b. Analyze endpoint gracefully falls back to default engine if session is unissued
+    # 3b. Analyze endpoint rejects unissued session tokens instead of falling back
     unissued_analyze = client.post(
         "/analyze",
         headers={"X-Session-ID": "unissued-stale-session-token-9999"},
         data={"question": "What is the summary of this data?"},
         files={"file": ("test.csv", io.BytesIO(csv_content), "text/csv")}
     )
-    # Must NOT fail with 400 "Invalid or unissued session token"
-    assert unissued_analyze.status_code != 400
-    assert unissued_analyze.status_code in [200, 503]
+    assert unissued_analyze.status_code == 401
+    assert "unissued-stale-session-token-9999" not in unissued_analyze.text
 
     # 4. Clear config using X-Session-ID header without body session_id
     clear_res = client.post("/config/clear", headers={"X-Session-ID": token})
@@ -1108,7 +1124,7 @@ def test_29_ollama_rejects_http_redirects(monkeypatch):
         def raise_for_status(self):
             pass
 
-    monkeypatch.setattr("requests.get", lambda *args, **kwargs: MockRedirectResponse())
+    monkeypatch.setattr("requests.Session.request", lambda *args, **kwargs: MockRedirectResponse())
 
     token = issue_session_token()
     # Permit loopback so we test redirect behavior
@@ -1227,7 +1243,7 @@ def test_32_config_test_rate_limiting_per_session(monkeypatch):
         status_code = 200
         is_redirect = False
 
-    monkeypatch.setattr("requests.get", lambda *args, **kwargs: MockSuccess())
+    monkeypatch.setattr("requests.Session.request", lambda *args, **kwargs: MockSuccess())
 
     token = issue_session_token()
 
@@ -1268,7 +1284,7 @@ def test_33_config_test_rate_limiting_per_ip(monkeypatch):
         status_code = 200
         is_redirect = False
 
-    monkeypatch.setattr("requests.get", lambda *args, **kwargs: MockSuccess())
+    monkeypatch.setattr("requests.Session.request", lambda *args, **kwargs: MockSuccess())
 
     # Send 20 requests using distinct sessions from the same IP (testclient host: 'testclient')
     for i in range(20):
@@ -1359,7 +1375,7 @@ def test_35_local_ollama_dev_configuration_toggle(monkeypatch):
         status_code = 200
         is_redirect = False
 
-    monkeypatch.setattr("requests.get", lambda *args, **kwargs: MockOllama200())
+    monkeypatch.setattr("requests.Session.request", lambda *args, **kwargs: MockOllama200())
 
     allowed_res = client.post(
         "/config/test",
@@ -1383,7 +1399,7 @@ def test_36_secret_redaction_and_no_upstream_response_body_leak(monkeypatch):
         is_redirect = False
         text = '{"error": "Internal database crashed", "stack": "at /var/secret/keys.py", "internal_ip": "10.10.10.10"}'
 
-    monkeypatch.setattr("requests.get", lambda *args, **kwargs: Mock502InternalLeak())
+    monkeypatch.setattr("requests.Session.request", lambda *args, **kwargs: Mock502InternalLeak())
 
     token = issue_session_token()
     res = client.post(
@@ -1404,5 +1420,290 @@ def test_36_secret_redaction_and_no_upstream_response_body_leak(monkeypatch):
     assert "keys.py" not in detail
     assert "10.10.10.10" not in detail
     assert "sk-secret-leak-key-12345" not in detail
+
+
+# --------------------------------------------------------------------------
+# 37. POST /analyze session validation and conversation ownership isolation
+# --------------------------------------------------------------------------
+def test_37_analyze_requires_valid_session_and_enforces_conversation_ownership(monkeypatch):
+    from app.conversation_store import CONVERSATIONS
+
+    CONVERSATIONS.clear()
+    seen_histories = []
+
+    def fake_analyze_dataset(df, question, conversation_history=None, session_config=None):
+        seen_histories.append(list(conversation_history or []))
+        updated_history = list(conversation_history or []) + [
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": f"Answered: {question}"},
+        ]
+        return {
+            "question": question,
+            "selected_tool": "get_dataset_summary",
+            "arguments": {},
+            "summary": f"Summary for {question}",
+            "key_findings": ["OK"],
+            "results": {"total_rows": len(df)},
+            "tool_results": [],
+            "tool_calls_count": 1,
+            "stop_reason": "completed",
+            "conversation_history": updated_history,
+        }
+
+    monkeypatch.setattr("app.main.analyze_dataset", fake_analyze_dataset)
+
+    csv_content = b"City,Sales\nDelhi,500\nMumbai,800\n"
+
+    # 1. Missing session token rejected (401) without invoking analysis
+    missing_res = client.post(
+        "/analyze",
+        data={"question": "Summarize this dataset"},
+        files={"file": ("sales.csv", io.BytesIO(csv_content), "text/csv")},
+    )
+    assert missing_res.status_code == 401
+    assert len(seen_histories) == 0
+
+    # 2. Invalid/unissued session token rejected (401) and token not leaked
+    bad_token = "unissued-analyze-token-abcdef123456"
+    invalid_res = client.post(
+        "/analyze",
+        headers={"X-Session-ID": bad_token},
+        data={"question": "Summarize this dataset"},
+        files={"file": ("sales.csv", io.BytesIO(csv_content), "text/csv")},
+    )
+    assert invalid_res.status_code == 401
+    assert bad_token not in invalid_res.text
+    assert len(seen_histories) == 0
+
+    # 3. Expired session token rejected (401) and token not leaked
+    expired_token = register_session_token("expired-analyze-token-abcdef1234", ttl_seconds=0)
+    time.sleep(0.01)
+    expired_res = client.post(
+        "/analyze",
+        headers={"X-Session-ID": expired_token},
+        data={"question": "Summarize this dataset"},
+        files={"file": ("sales.csv", io.BytesIO(csv_content), "text/csv")},
+    )
+    assert expired_res.status_code == 401
+    assert expired_token not in expired_res.text
+    assert len(seen_histories) == 0
+
+    # 4. Valid session A creates a conversation owned by A
+    session_a = issue_session_token()
+    session_b = issue_session_token()
+
+    first_res = client.post(
+        "/analyze",
+        headers={"X-Session-ID": session_a},
+        data={"question": "First question"},
+        files={"file": ("sales.csv", io.BytesIO(csv_content), "text/csv")},
+    )
+    assert first_res.status_code == 200
+    conv_id = first_res.json()["conversation_id"]
+    assert CONVERSATIONS[conv_id]["owner_session_id"] == session_a
+    assert len(seen_histories) == 1
+    assert seen_histories[0] == []
+
+    # 5. Same session A can ask follow-up question and receives prior history
+    followup_res = client.post(
+        "/analyze",
+        headers={"X-Session-ID": session_a},
+        data={"question": "Follow-up question", "conversation_id": conv_id},
+    )
+    assert followup_res.status_code == 200
+    assert followup_res.json()["conversation_id"] == conv_id
+    assert len(seen_histories) == 2
+    assert len(seen_histories[1]) == 2
+    assert seen_histories[1][0]["content"] == "First question"
+
+    # 6. Different session B cannot access session A's conversation (403)
+    cross_res = client.post(
+        "/analyze",
+        headers={"X-Session-ID": session_b},
+        data={"question": "Try to read A's data", "conversation_id": conv_id},
+    )
+    assert cross_res.status_code == 403
+    assert session_a not in cross_res.text
+    assert session_b not in cross_res.text
+    # Ensure analysis did not run and A's history was untouched
+    assert len(seen_histories) == 2
+    assert len(CONVERSATIONS[conv_id]["messages"]) == 4
+
+    # 7. Missing session token on follow-up also rejected (401)
+    no_auth_followup = client.post(
+        "/analyze",
+        data={"question": "No auth follow-up", "conversation_id": conv_id},
+    )
+    assert no_auth_followup.status_code == 401
+    assert len(seen_histories) == 2
+
+    CONVERSATIONS.clear()
+
+
+# --------------------------------------------------------------------------
+# 38. Session, rate-limit, and capacity lifecycle management
+# --------------------------------------------------------------------------
+def test_38_expired_sessions_cleaned_up_on_issuance_and_valid_preserved():
+    from app.llm_client import _ISSUED_SESSIONS, _USER_SESSIONS, set_session_config
+
+    expired_id = register_session_token("expired-lifecycle-token-1", ttl_seconds=0)
+    active_id = issue_session_token(ttl_seconds=60)
+    set_session_config(active_id, provider="ollama", model="qwen2.5:1.5b")
+    # Simulate an expired _USER_SESSIONS entry paired with expired_id
+    _USER_SESSIONS[expired_id] = {
+        "provider": "ollama",
+        "api_key": None,
+        "model": "qwen2.5:1.5b",
+        "base_url": "http://localhost:11434",
+        "created_at": time.time() - 7200,
+        "last_active": time.time() - 7200,
+    }
+    time.sleep(0.02)
+
+    # Issuing a new session triggers cleanup across both registries
+    new_id = issue_session_token(ttl_seconds=60)
+
+    assert expired_id not in _ISSUED_SESSIONS
+    assert expired_id not in _USER_SESSIONS
+    assert active_id in _ISSUED_SESSIONS
+    assert active_id in _USER_SESSIONS
+    assert new_id in _ISSUED_SESSIONS
+
+
+def test_39_session_capacity_limit_and_503_response(monkeypatch):
+    from app.llm_client import _ISSUED_SESSIONS, SessionCapacityError
+
+    monkeypatch.setenv("INSIGHTFORGE_MAX_SESSIONS", "2")
+    expired_id = register_session_token("expired-cap-token-0001", ttl_seconds=0)
+    active_id = issue_session_token(ttl_seconds=60)
+    time.sleep(0.02)
+
+    # Expired session is purged so a new session can be created
+    second_active = issue_session_token(ttl_seconds=60)
+    assert expired_id not in _ISSUED_SESSIONS
+    assert active_id in _ISSUED_SESSIONS
+    assert second_active in _ISSUED_SESSIONS
+
+    # Now at capacity with 2 active sessions; direct call raises SessionCapacityError
+    with pytest.raises(SessionCapacityError):
+        issue_session_token(ttl_seconds=60)
+
+    # HTTP endpoint returns 503 and preserves active sessions
+    res = client.post("/config/session")
+    assert res.status_code == 503
+    assert active_id in _ISSUED_SESSIONS
+    assert second_active in _ISSUED_SESSIONS
+
+
+def test_40_rate_limit_cleanup_and_key_cap(monkeypatch):
+    from app.llm_client import (
+        _TEST_RATE_LIMITS,
+        check_connection_test_rate_limit,
+        cleanup_expired_rate_limits,
+        reset_connection_test_rate_limits,
+    )
+
+    reset_connection_test_rate_limits()
+    monkeypatch.setenv("INSIGHTFORGE_MAX_RATE_LIMIT_KEYS", "2")
+
+    now = time.time()
+    # Seed 2 stale entries outside the 60s window
+    _TEST_RATE_LIMITS["ip:1.1.1.1"] = [now - 120]
+    _TEST_RATE_LIMITS["ip:2.2.2.2"] = [now - 90]
+
+    removed = cleanup_expired_rate_limits(window_seconds=60, now=now)
+    assert removed == 2
+    assert _TEST_RATE_LIMITS == {}
+
+    # Fill key capacity with 2 active keys
+    assert check_connection_test_rate_limit("ip:3.3.3.3", max_requests=2, window_seconds=60) is True
+    assert check_connection_test_rate_limit("ip:4.4.4.4", max_requests=2, window_seconds=60) is True
+    # 3rd unique key is rejected once key capacity is reached (prevents unbounded growth)
+    assert check_connection_test_rate_limit("ip:5.5.5.5", max_requests=2, window_seconds=60) is False
+    # Existing active keys still enforce their per-identifier sliding window
+    assert check_connection_test_rate_limit("ip:3.3.3.3", max_requests=2, window_seconds=60) is True
+    assert check_connection_test_rate_limit("ip:3.3.3.3", max_requests=2, window_seconds=60) is False
+
+    reset_connection_test_rate_limits()
+
+
+def test_41_analyze_returns_503_when_conversation_capacity_reached(monkeypatch):
+    from app.conversation_store import CONVERSATIONS
+
+    CONVERSATIONS.clear()
+    monkeypatch.setenv("INSIGHTFORGE_MAX_CONVERSATIONS", "1")
+
+    def fake_analyze(df, question, conversation_history=None, session_config=None):
+        return {
+            "question": question,
+            "selected_tool": "get_dataset_summary",
+            "arguments": {},
+            "summary": "OK",
+            "key_findings": [],
+            "results": {"total_rows": len(df)},
+            "tool_results": [],
+            "tool_calls_count": 1,
+            "stop_reason": "completed",
+            "conversation_history": [{"role": "user", "content": question}],
+        }
+
+    monkeypatch.setattr("app.main.analyze_dataset", fake_analyze)
+
+    csv_content = b"City,Sales\nDelhi,500\n"
+    session_a = issue_session_token()
+    session_b = issue_session_token()
+
+    first_res = client.post(
+        "/analyze",
+        headers={"X-Session-ID": session_a},
+        data={"question": "Summary A"},
+        files={"file": ("a.csv", io.BytesIO(csv_content), "text/csv")},
+    )
+    assert first_res.status_code == 200
+    conv_a = first_res.json()["conversation_id"]
+
+    second_res = client.post(
+        "/analyze",
+        headers={"X-Session-ID": session_b},
+        data={"question": "Summary B"},
+        files={"file": ("b.csv", io.BytesIO(csv_content), "text/csv")},
+    )
+    assert second_res.status_code == 503
+    assert conv_a in CONVERSATIONS
+    assert session_a not in second_res.text
+    assert session_b not in second_res.text
+
+    CONVERSATIONS.clear()
+
+
+def test_42_concurrent_session_issuance_and_cleanup(monkeypatch):
+    import threading
+    from app.llm_client import _ISSUED_SESSIONS, cleanup_expired_sessions
+
+    monkeypatch.setenv("INSIGHTFORGE_MAX_SESSIONS", "100")
+    issued = []
+    errors = []
+    lock = threading.Lock()
+
+    def worker():
+        try:
+            tok = issue_session_token(ttl_seconds=60)
+            cleanup_expired_sessions()
+            with lock:
+                issued.append(tok)
+        except Exception as exc:
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert len(issued) == 20
+    assert len(set(issued)) == 20
+    assert all(tok in _ISSUED_SESSIONS for tok in issued)
 
 

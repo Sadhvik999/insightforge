@@ -201,3 +201,72 @@ def aggregate_data(df, group_column=None, target_column=None, operation="mean"):
             result = pd.DataFrame([{"result": val}])
 
     return result
+
+
+# --------------------------------------------------
+# TOOL 5: Calculate group share / percentage of total
+# --------------------------------------------------
+
+def calculate_percentage(
+    df,
+    group_column,
+    target_column,
+    operation="sum",
+    group_value=None
+):
+    """
+    Calculate each group's (or a specific group's) percentage share of the
+    overall dataset total using exact Python arithmetic:
+        (group_value_total / overall_total) * 100
+
+    Supported additive operations:
+        sum, count
+    """
+    if group_column not in df.columns:
+        raise ValueError(f"Column not found: {group_column}")
+
+    if target_column not in df.columns:
+        raise ValueError(f"Column not found: {target_column}")
+
+    if operation not in ["sum", "count"]:
+        raise ValueError(
+            f"Unsupported percentage operation: {operation}. Use 'sum' or 'count'."
+        )
+
+    if operation == "sum" and not pd.api.types.is_numeric_dtype(df[target_column]):
+        raise ValueError(
+            f"Target column must be numerical for {operation}"
+        )
+
+    grouped = (
+        df.groupby(group_column, dropna=False)[target_column]
+        .agg(operation)
+        .reset_index(name="value")
+    )
+
+    overall_total = float(grouped["value"].sum())
+    if overall_total == 0:
+        raise ValueError(
+            "Cannot calculate percentage because the overall total is zero."
+        )
+
+    grouped["value"] = grouped["value"].astype(float)
+    grouped["overall_total"] = overall_total
+    grouped["percentage"] = ((grouped["value"] / overall_total) * 100.0).round(2)
+    grouped = grouped.sort_values(by="value", ascending=False).reset_index(drop=True)
+
+    if group_value is not None:
+        target_str = str(group_value).strip()
+        exact_mask = grouped[group_column].astype(str).str.strip() == target_str
+        if exact_mask.any():
+            return grouped.loc[exact_mask].reset_index(drop=True)
+
+        ci_mask = grouped[group_column].astype(str).str.strip().str.lower() == target_str.lower()
+        if ci_mask.any():
+            return grouped.loc[ci_mask].reset_index(drop=True)
+
+        raise ValueError(
+            f"Group value '{group_value}' not found in column '{group_column}'."
+        )
+
+    return grouped

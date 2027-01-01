@@ -1,5 +1,10 @@
 from fastapi.testclient import TestClient
+from app.llm_client import issue_session_token
 from app.main import app
+
+
+def _auth_headers():
+    return {"X-Session-ID": issue_session_token()}
 
 
 def test_health_check_endpoint():
@@ -50,6 +55,7 @@ def test_clean_endpoint_success():
 
     response = client.post(
         "/clean",
+        headers=_auth_headers(),
         files={
             "file": ("test_dataset.csv", io.BytesIO(csv_data.encode("utf-8")), "text/csv")
         }
@@ -77,6 +83,7 @@ def test_clean_endpoint_non_csv_rejection():
 
     response = client.post(
         "/clean",
+        headers=_auth_headers(),
         files={
             "file": ("test_file.txt", io.BytesIO(b"Hello world"), "text/plain")
         }
@@ -106,6 +113,7 @@ def test_clean_endpoint_with_approved_drop_columns():
 
     response = client.post(
         "/clean",
+        headers=_auth_headers(),
         files={
             "file": ("test.csv", io.BytesIO(csv_data.encode("utf-8")), "text/csv")
         },
@@ -131,6 +139,7 @@ def test_clean_endpoint_with_invalid_drop_columns_returns_400():
 
     response = client.post(
         "/clean",
+        headers=_auth_headers(),
         files={
             "file": ("test.csv", io.BytesIO(csv_data.encode("utf-8")), "text/csv")
         },
@@ -159,6 +168,7 @@ def test_clean_endpoint_with_custom_threshold():
     # 3 out of 5 = 60% missing. With threshold=50, 60% >= 50%, so it is dropped by mandatory rule
     response = client.post(
         "/clean",
+        headers=_auth_headers(),
         files={
             "file": ("test.csv", io.BytesIO(csv_data.encode("utf-8")), "text/csv")
         },
@@ -185,6 +195,7 @@ def test_clean_endpoint_invalid_threshold_returns_400():
 
     response = client.post(
         "/clean",
+        headers=_auth_headers(),
         files={
             "file": ("test.csv", io.BytesIO(csv_data.encode("utf-8")), "text/csv")
         },
@@ -206,6 +217,7 @@ def test_clean_endpoint_zero_and_negative_threshold_returns_400():
     for bad_threshold in ["0", "-10", "0.99", "100.1"]:
         response = client.post(
             "/clean",
+            headers=_auth_headers(),
             files={
                 "file": ("test.csv", io.BytesIO(csv_data.encode("utf-8")), "text/csv")
             },
@@ -225,6 +237,7 @@ def test_clean_endpoint_invalid_numerical_strategy_returns_400():
 
     response = client.post(
         "/clean",
+        headers=_auth_headers(),
         files={
             "file": ("test.csv", io.BytesIO(csv_data.encode("utf-8")), "text/csv")
         },
@@ -245,6 +258,7 @@ def test_clean_endpoint_invalid_outlier_treatment_returns_400():
 
     response = client.post(
         "/clean",
+        headers=_auth_headers(),
         files={
             "file": ("test.csv", io.BytesIO(csv_data.encode("utf-8")), "text/csv")
         },
@@ -268,6 +282,7 @@ def test_clean_endpoint_with_outlier_capping():
 
     response = client.post(
         "/clean",
+        headers=_auth_headers(),
         files={
             "file": ("test.csv", io.BytesIO(csv_data.encode("utf-8")), "text/csv")
         },

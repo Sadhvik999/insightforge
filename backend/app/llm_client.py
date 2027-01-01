@@ -1,5 +1,6 @@
 import os
 import re
+import math
 import time
 import json
 import uuid
@@ -9,7 +10,14 @@ import copy
 import socket
 import urllib.parse
 import ipaddress
+from dataclasses import dataclass
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+from urllib3.poolmanager import PoolManager
+from urllib3.util.timeout import _DEFAULT_TIMEOUT as _URLLIB3_DEFAULT_TIMEOUT
 
 
 # Default provider constants
@@ -19,6 +27,89 @@ DEFAULT_OLLAMA_MODEL = os.environ.get("DEFAULT_OLLAMA_MODEL", "qwen2.5:1.5b")
 
 DEFAULT_OPENAI_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
 DEFAULT_OPENAI_MODEL = os.environ.get("DEFAULT_OPENAI_MODEL", "gpt-4o-mini")
+
+# Lifecycle defaults (read dynamically via helpers so env changes take effect)
+DEFAULT_SESSION_TTL_SECONDS = 3600
+DEFAULT_MAX_SESSIONS = 1000
+DEFAULT_MAX_RATE_LIMIT_KEYS = 10000
+DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60
+DEFAULT_SESSION_RATE_LIMIT = 10
+DEFAULT_INSPECT_RATE_LIMIT = 20
+DEFAULT_CLEAN_RATE_LIMIT = 10
+DEFAULT_DOWNLOAD_RATE_LIMIT = 30
+DEFAULT_ANALYZE_RATE_LIMIT = 15
+DEFAULT_CONFIG_TEST_IP_RATE_LIMIT = 20
+DEFAULT_CONFIG_TEST_SESSION_RATE_LIMIT = 10
+
+
+def _read_positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+        return value if value > 0 else default
+    except ValueError:
+        return default
+
+
+def get_session_ttl() -> int:
+    """Return configured session inactivity TTL in seconds (default: 3600)."""
+    return _read_positive_int_env("INSIGHTFORGE_SESSION_TTL", DEFAULT_SESSION_TTL_SECONDS)
+
+
+def get_max_sessions() -> int:
+    """Return configured maximum number of active sessions (default: 1000)."""
+    return _read_positive_int_env("INSIGHTFORGE_MAX_SESSIONS", DEFAULT_MAX_SESSIONS)
+
+
+def get_max_rate_limit_keys() -> int:
+    """Return configured maximum tracked rate-limit keys (default: 10000)."""
+    return _read_positive_int_env("INSIGHTFORGE_MAX_RATE_LIMIT_KEYS", DEFAULT_MAX_RATE_LIMIT_KEYS)
+
+
+def get_rate_limit_window_seconds() -> int:
+    """Return configured sliding window duration in seconds (default: 60)."""
+    return _read_positive_int_env("INSIGHTFORGE_RATE_LIMIT_WINDOW_SECONDS", DEFAULT_RATE_LIMIT_WINDOW_SECONDS)
+
+
+def get_session_rate_limit() -> int:
+    """Return max POST /config/session requests per IP per window (default: 10)."""
+    return _read_positive_int_env("INSIGHTFORGE_SESSION_RATE_LIMIT", DEFAULT_SESSION_RATE_LIMIT)
+
+
+def get_inspect_rate_limit() -> int:
+    """Return max POST /inspect requests per identity per window (default: 20)."""
+    return _read_positive_int_env("INSIGHTFORGE_INSPECT_RATE_LIMIT", DEFAULT_INSPECT_RATE_LIMIT)
+
+
+def get_clean_rate_limit() -> int:
+    """Return max POST /clean requests per identity per window (default: 10)."""
+    return _read_positive_int_env("INSIGHTFORGE_CLEAN_RATE_LIMIT", DEFAULT_CLEAN_RATE_LIMIT)
+
+
+def get_download_rate_limit() -> int:
+    """Return max GET /clean/download requests per session per window (default: 30)."""
+    return _read_positive_int_env("INSIGHTFORGE_DOWNLOAD_RATE_LIMIT", DEFAULT_DOWNLOAD_RATE_LIMIT)
+
+
+def get_analyze_rate_limit() -> int:
+    """Return max POST /analyze requests per session per window (default: 15)."""
+    return _read_positive_int_env("INSIGHTFORGE_ANALYZE_RATE_LIMIT", DEFAULT_ANALYZE_RATE_LIMIT)
+
+
+def get_config_test_ip_rate_limit() -> int:
+    """Return max POST /config/test requests per IP per window (default: 20)."""
+    return _read_positive_int_env("INSIGHTFORGE_CONFIG_TEST_IP_RATE_LIMIT", DEFAULT_CONFIG_TEST_IP_RATE_LIMIT)
+
+
+def get_config_test_session_rate_limit() -> int:
+    """Return max POST /config/test requests per session per window (default: 10)."""
+    return _read_positive_int_env("INSIGHTFORGE_CONFIG_TEST_SESSION_RATE_LIMIT", DEFAULT_CONFIG_TEST_SESSION_RATE_LIMIT)
+
+
+class SessionCapacityError(RuntimeError):
+    """Raised when the active session registry reaches its configured capacity."""
 
 # Environment configuration for local loopback development endpoints
 # Default is FALSE for production safety.
@@ -56,7 +147,73 @@ _SESSION_LOCK = threading.RLock()
 # Connection test rate limiting tracking:
 # key -> list of request timestamps within current sliding window
 _TEST_RATE_LIMITS: dict[str, list[float]] = {}
+_TEST_RATE_LIMIT_WINDOWS: dict[str, int] = {}
 _TEST_RATE_LIMIT_LOCK = threading.RLock()
+
+
+def cleanup_expired_rate_limits(
+    window_seconds: int = 60,
+    now: float | None = None
+) -> int:
+    """
+    Remove expired timestamps and empty identifier buckets from _TEST_RATE_LIMITS.
+    Returns the number of identifier keys deleted. Thread-safe.
+    """
+    current_time = time.time() if now is None else now
+    removed_keys = 0
+    with _TEST_RATE_LIMIT_LOCK:
+        for key in list(_TEST_RATE_LIMITS.keys()):
+            key_window = _TEST_RATE_LIMIT_WINDOWS.get(key, window_seconds)
+            cutoff = current_time - key_window
+            valid_timestamps = [ts for ts in _TEST_RATE_LIMITS[key] if ts > cutoff]
+            if valid_timestamps:
+                _TEST_RATE_LIMITS[key] = valid_timestamps
+            else:
+                _TEST_RATE_LIMITS.pop(key, None)
+                _TEST_RATE_LIMIT_WINDOWS.pop(key, None)
+                removed_keys += 1
+    return removed_keys
+
+
+def check_rate_limit(
+    identifier: str,
+    max_requests: int = 10,
+    window_seconds: int = 60
+) -> tuple[bool, int]:
+    """
+    Shared thread-safe sliding-window rate limiter.
+    Prunes expired buckets on check and enforces INSIGHTFORGE_MAX_RATE_LIMIT_KEYS
+    to prevent unbounded memory growth from unique IPs or session IDs.
+
+    Returns:
+        (allowed, retry_after_seconds): retry_after_seconds is 0 when allowed.
+    """
+    if not identifier:
+        return False, max(1, int(window_seconds))
+
+    effective_window = max(1, int(window_seconds))
+    now = time.time()
+    max_keys = get_max_rate_limit_keys()
+    with _TEST_RATE_LIMIT_LOCK:
+        cleanup_expired_rate_limits(window_seconds=effective_window, now=now)
+
+        if identifier not in _TEST_RATE_LIMITS and len(_TEST_RATE_LIMITS) >= max_keys:
+            return False, effective_window
+
+        timestamps = _TEST_RATE_LIMITS.get(identifier, [])
+        cutoff = now - effective_window
+        valid_timestamps = [ts for ts in timestamps if ts > cutoff]
+        if len(valid_timestamps) >= max_requests:
+            _TEST_RATE_LIMITS[identifier] = valid_timestamps
+            _TEST_RATE_LIMIT_WINDOWS[identifier] = effective_window
+            oldest = valid_timestamps[0]
+            retry_after = max(1, int(math.ceil(effective_window - (now - oldest))))
+            return False, retry_after
+
+        valid_timestamps.append(now)
+        _TEST_RATE_LIMITS[identifier] = valid_timestamps
+        _TEST_RATE_LIMIT_WINDOWS[identifier] = effective_window
+        return True, 0
 
 
 def check_connection_test_rate_limit(
@@ -65,31 +222,21 @@ def check_connection_test_rate_limit(
     window_seconds: int = 60
 ) -> bool:
     """
-    Sliding window rate limiter for connection tests.
-    Default limit: 10 tests per 60 seconds per identifier.
-    Returns True if permitted, False if limit exceeded.
+    Backward-compatible boolean wrapper around check_rate_limit().
     """
-    if not identifier:
-        return False
-
-    now = time.time()
-    with _TEST_RATE_LIMIT_LOCK:
-        timestamps = _TEST_RATE_LIMITS.setdefault(identifier, [])
-        cutoff = now - window_seconds
-        valid_timestamps = [ts for ts in timestamps if ts > cutoff]
-        if len(valid_timestamps) >= max_requests:
-            _TEST_RATE_LIMITS[identifier] = valid_timestamps
-            return False
-
-        valid_timestamps.append(now)
-        _TEST_RATE_LIMITS[identifier] = valid_timestamps
-        return True
+    allowed, _ = check_rate_limit(
+        identifier=identifier,
+        max_requests=max_requests,
+        window_seconds=window_seconds
+    )
+    return allowed
 
 
 def reset_connection_test_rate_limits() -> None:
     """Clear all connection test rate limit counters (used for test isolation)."""
     with _TEST_RATE_LIMIT_LOCK:
         _TEST_RATE_LIMITS.clear()
+        _TEST_RATE_LIMIT_WINDOWS.clear()
 
 # --------------------------------------------------------------------------
 # Multi-User Session Architecture & Concurrency Model:
@@ -144,66 +291,86 @@ def generate_session_id() -> str:
     return secrets.token_hex(32)
 
 
-def issue_session_token(ttl_seconds: int = 3600) -> str:
+def issue_session_token(ttl_seconds: int | None = None) -> str:
     """
     Generate, register, and return an authoritative cryptographically secure session token.
     Uses 256 bits of entropy via secrets.token_hex(32).
+    Purges expired sessions first and enforces INSIGHTFORGE_MAX_SESSIONS without
+    evicting currently active sessions.
     """
+    effective_ttl = get_session_ttl() if ttl_seconds is None else ttl_seconds
     token = secrets.token_hex(32)
     now = time.time()
+    max_sessions = get_max_sessions()
     with _SESSION_LOCK:
+        cleanup_expired_sessions()
+        if len(_ISSUED_SESSIONS) >= max_sessions:
+            raise SessionCapacityError("Server session capacity reached. Please try again later.")
         _ISSUED_SESSIONS[token] = {
             "created_at": now,
             "last_active": now,
-            "ttl": ttl_seconds
+            "ttl": effective_ttl
         }
     return token
 
 
-def register_session_token(session_id: str, ttl_seconds: int = 3600) -> str:
+def register_session_token(session_id: str, ttl_seconds: int | None = None) -> str:
     """
     Register a specific valid session token into the authoritative registry.
     Useful for internal registration or testing fixtures.
+    Purges expired sessions first and enforces INSIGHTFORGE_MAX_SESSIONS for new entries.
     """
+    effective_ttl = get_session_ttl() if ttl_seconds is None else ttl_seconds
     valid_id = validate_session_id(session_id)
     now = time.time()
+    max_sessions = get_max_sessions()
     with _SESSION_LOCK:
+        cleanup_expired_sessions()
+        if valid_id not in _ISSUED_SESSIONS and len(_ISSUED_SESSIONS) >= max_sessions:
+            raise SessionCapacityError("Server session capacity reached. Please try again later.")
         _ISSUED_SESSIONS[valid_id] = {
             "created_at": now,
             "last_active": now,
-            "ttl": ttl_seconds
+            "ttl": effective_ttl
         }
     return valid_id
 
 
-def verify_session_token(session_id: str | None, max_age_seconds: int = 3600) -> str:
+def verify_session_token(session_id: str | None, max_age_seconds: int | None = None) -> str:
     """
     Verify that a session token is well-formed, exists in the authoritative registry,
-    and has not expired. Updates the last_active timestamp on successful verification.
+    and has not expired. Updates the last_active timestamp on successful verification
+    and cleans up other expired sessions.
     Raises ValueError with a clear message if unissued, invalid, or expired.
     """
     if not session_id or not isinstance(session_id, str):
         raise ValueError("session_id is required and must be a non-empty string.")
 
     valid_id = validate_session_id(session_id)
+    effective_max_age = get_session_ttl() if max_age_seconds is None else max_age_seconds
 
     with _SESSION_LOCK:
         if valid_id not in _ISSUED_SESSIONS:
+            cleanup_expired_sessions()
             raise ValueError(
                 "Invalid or unissued session token. Please obtain a valid session from /config/session."
             )
 
         meta = _ISSUED_SESSIONS[valid_id]
         now = time.time()
-        ttl = meta.get("ttl", max_age_seconds)
+        ttl = meta.get("ttl", effective_max_age)
 
         if now - meta.get("last_active", now) > ttl:
-            # Purge expired session from both registries
+            # Purge expired session from both registries and clean up other stale entries
             _ISSUED_SESSIONS.pop(valid_id, None)
             _USER_SESSIONS.pop(valid_id, None)
+            cleanup_expired_sessions()
             raise ValueError("Session token has expired. Please obtain a new session.")
 
         meta["last_active"] = now
+        if valid_id in _USER_SESSIONS:
+            _USER_SESSIONS[valid_id]["last_active"] = now
+        cleanup_expired_sessions()
         return valid_id
 
 
@@ -235,21 +402,39 @@ def validate_session_id(session_id: str | None) -> str:
         )
 
     if cleaned.lower() in RESERVED_SESSION_IDS:
-        raise ValueError(f"Invalid session_id: '{cleaned}' is a reserved identifier.")
+        raise ValueError("Invalid session_id: reserved identifiers are not permitted.")
 
     return cleaned
+
+
+@dataclass(frozen=True)
+class PinnedEndpoint:
+    """Validated outbound endpoint paired with its pre-resolved, verified IP addresses."""
+    normalized_url: str
+    scheme: str
+    hostname: str
+    port: int
+    pinned_ips: tuple[str, ...]
+    is_local_allowed: bool = False
 
 
 def is_ip_private_or_restricted(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """
     Check if an IPv4 or IPv6 address is private, loopback, link-local, multicast,
-    reserved, or belongs to a known cloud metadata address.
+    reserved, unspecified, non-global (e.g. CGNAT 100.64.0.0/10), IPv4-mapped to a
+    restricted address, or belongs to a known cloud metadata address.
     """
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        if is_ip_private_or_restricted(ip_obj.ipv4_mapped):
+            return True
+
     ip_str = str(ip_obj).lower()
     if ip_str in CLOUD_METADATA_IPS:
         return True
+
     return (
-        ip_obj.is_private
+        not ip_obj.is_global
+        or ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_link_local
         or ip_obj.is_multicast
@@ -258,23 +443,125 @@ def is_ip_private_or_restricted(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Ad
     )
 
 
-def validate_custom_api_url(url: str | None, allow_local: bool | None = None) -> str:
-    """
-    Validate and sanitize a Base URL (Custom API, Ollama, OpenAI) with strict SSRF protection:
-    - Parses with urllib.parse.urlsplit
-    - Permits HTTPS for remote endpoints
-    - Permits HTTP only for loopback endpoints when allow_local is True
-    - Rejects malformed URLs, unsupported schemes, embedded credentials, and invalid ports
-    - Blocks private, multicast, link-local, reserved, and cloud metadata IPv4/IPv6 destinations
-    - Performs DNS resolution checks against resolved addresses
-    - Returns stripped and normalized URL without trailing slash
+def _is_loopback_hostname(lowered_host: str) -> bool:
+    return lowered_host == "localhost" or lowered_host.endswith(".localhost")
 
-    Residual Security Limitation Notice (DNS Rebinding):
-    Pre-flight DNS validation prevents connecting to static internal names and private IPs.
-    However, there remains a theoretical Time-of-Check to Time-of-Use (TOCTOU) DNS rebinding
-    window between this resolution check and the subsequent requests call if a malicious DNS
-    server dynamically alters its response. Complete protection against DNS rebinding would
-    require a custom HTTP transport adapter with IP pinning.
+
+def _resolve_tcp_ips(hostname: str, port: int) -> list[str]:
+    """Resolve hostname for TCP sockets and return deduplicated IP strings preserving order."""
+    try:
+        addr_info = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        raise ValueError("Could not resolve provider host.")
+    except Exception:
+        raise ValueError("DNS resolution failed for provider host.")
+
+    if not addr_info:
+        raise ValueError("Provider host did not resolve to any IP addresses.")
+
+    seen: set[str] = set()
+    ips: list[str] = []
+    for entry in addr_info:
+        raw_ip = entry[4][0]
+        if not isinstance(raw_ip, str) or "%" in raw_ip:
+            raise ValueError("Provider host resolved to an unsupported IP address format.")
+        if raw_ip not in seen:
+            seen.add(raw_ip)
+            ips.append(raw_ip)
+    return ips
+
+
+def _resolve_and_pin_local_loopback(
+    hostname: str,
+    port: int,
+    ip_literal_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    allow_local: bool,
+) -> tuple[str, ...]:
+    """
+    Validate the explicit local loopback exception (used for local Ollama / vLLM / LM Studio).
+    When enabled via ALLOW_LOCAL_CUSTOM_API=true, still ensures every resolved address is
+    strictly loopback so *.localhost or modified DNS cannot reach LAN or metadata services.
+    """
+    if not allow_local:
+        raise ValueError(
+            "Localhost/loopback destinations are disabled by policy. "
+            "Set ALLOW_LOCAL_CUSTOM_API=true in environment for local development."
+        )
+
+    if ip_literal_obj is not None:
+        return (str(ip_literal_obj),)
+
+    raw_ips = _resolve_tcp_ips(hostname, port)
+    pinned: list[str] = []
+    for ip_str in raw_ips:
+        try:
+            resolved_ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            raise ValueError("Localhost destination resolved to an invalid IP address.")
+        # Unwrap IPv4-mapped IPv6 before checking loopback
+        check_ip = (
+            resolved_ip.ipv4_mapped
+            if isinstance(resolved_ip, ipaddress.IPv6Address) and resolved_ip.ipv4_mapped is not None
+            else resolved_ip
+        )
+        if not check_ip.is_loopback:
+            raise ValueError(
+                "Localhost destination resolved to a non-loopback IP address and was blocked."
+            )
+        pinned.append(str(resolved_ip))
+
+    return tuple(pinned)
+
+
+def _resolve_and_pin_remote_endpoint(
+    hostname: str,
+    port: int,
+    scheme: str,
+    ip_literal_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+) -> tuple[str, ...]:
+    """
+    Validate a remote provider endpoint: requires HTTPS and rejects any destination
+    whose literal IP or ANY resolved DNS IP is private, loopback, link-local, reserved,
+    multicast, unspecified, non-global, or cloud metadata.
+    """
+    if scheme != "https":
+        raise ValueError("Provider endpoints for remote destinations must use HTTPS.")
+
+    if ip_literal_obj is not None:
+        if is_ip_private_or_restricted(ip_literal_obj):
+            raise ValueError(
+                "Destination IP is in a private, link-local, or restricted range."
+            )
+        return (str(ip_literal_obj),)
+
+    raw_ips = _resolve_tcp_ips(hostname, port)
+    pinned: list[str] = []
+    for ip_str in raw_ips:
+        try:
+            resolved_ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            raise ValueError("Provider host resolved to an invalid IP address.")
+
+        if is_ip_private_or_restricted(resolved_ip):
+            raise ValueError(
+                "Host resolves to restricted IP address and was blocked."
+            )
+        pinned.append(str(resolved_ip))
+
+    return tuple(pinned)
+
+
+def resolve_and_pin_endpoint(url: str | None, allow_local: bool | None = None) -> PinnedEndpoint:
+    """
+    Parse, validate, and DNS-pin a Base URL (Custom API, Ollama, OpenAI-compatible).
+    - Parses with urllib.parse.urlsplit
+    - Rejects malformed URLs, unsupported schemes, embedded credentials, invalid ports,
+      and cloud metadata hostnames
+    - Clearly separates the trusted local loopback exception (only when ALLOW_LOCAL_CUSTOM_API=true)
+      from remote endpoint validation (HTTPS + strictly public resolved IPs)
+    - Rejects mixed public + restricted DNS responses
+    - Returns an immutable PinnedEndpoint whose pinned_ips are used directly by _PinnedDNSHTTPAdapter
+      so the underlying TCP socket never performs a second DNS lookup
     """
     if not url or not isinstance(url, str):
         raise ValueError("A valid Base URL starting with http:// or https:// is required.")
@@ -288,97 +575,298 @@ def validate_custom_api_url(url: str | None, allow_local: bool | None = None) ->
 
     try:
         parsed = urllib.parse.urlsplit(cleaned)
-    except Exception as e:
-        raise ValueError(f"Malformed URL: {e}")
+    except Exception:
+        raise ValueError("Malformed Base URL.")
 
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise ValueError(
-            f"A valid Base URL starting with http:// or https:// is required. Unsupported URL scheme '{scheme}'."
+            "A valid Base URL starting with http:// or https:// is required. Unsupported URL scheme."
         )
 
     if parsed.username or parsed.password or "@" in (parsed.netloc or ""):
         raise ValueError("Base URL must not contain embedded user credentials.")
+
+    if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
+        raise ValueError("Base URL must not contain query parameters or fragments.")
 
     hostname = parsed.hostname
     if not hostname:
         raise ValueError("Base URL must contain a valid host.")
 
     try:
-        port = parsed.port
+        explicit_port = parsed.port
     except ValueError:
         raise ValueError("URL contains an invalid port number.")
 
-    if port is not None and not (1 <= port <= 65535):
-        raise ValueError(f"Port {port} is out of valid range (1-65535).")
+    if explicit_port is not None and not (1 <= explicit_port <= 65535):
+        raise ValueError(f"Port {explicit_port} is out of valid range (1-65535).")
 
-    lowered_host = hostname.lower().strip("[]")
+    default_port = 443 if scheme == "https" else 80
+    port = explicit_port if explicit_port is not None else default_port
+    lowered_host = hostname.lower().strip("[]").rstrip(".")
 
     if lowered_host in CLOUD_METADATA_HOSTNAMES:
-        raise ValueError(f"Destination '{hostname}' is a blocked cloud metadata service.")
+        raise ValueError("Destination is a blocked cloud metadata service.")
 
-    # Check if host is an IP literal
-    is_ip_literal = False
+    if "%" in lowered_host:
+        raise ValueError("Base URL must not contain an IPv6 zone identifier.")
+
+    norm_host = f"[{lowered_host}]" if ":" in lowered_host else lowered_host
+    norm_netloc = norm_host if port == default_port else f"{norm_host}:{port}"
+    norm_path = parsed.path.rstrip("/")
+    normalized_url = urllib.parse.urlunsplit((scheme, norm_netloc, norm_path, "", ""))
+
     ip_literal_obj = None
     try:
         ip_literal_obj = ipaddress.ip_address(lowered_host)
-        is_ip_literal = True
     except ValueError:
-        is_ip_literal = False
+        ip_literal_obj = None
 
-    if is_ip_literal:
-        if ip_literal_obj.is_loopback:
-            if not allow_local:
-                raise ValueError(
-                    "Localhost/loopback destinations are disabled by policy. Set ALLOW_LOCAL_CUSTOM_API=true in environment for local development."
-                )
-            return cleaned.rstrip("/")
-
-        if scheme != "https":
-            raise ValueError("Provider endpoints for remote destinations must use HTTPS.")
-
-        if is_ip_private_or_restricted(ip_literal_obj):
-            raise ValueError(
-                f"Destination IP '{ip_literal_obj}' is in a private, link-local, or restricted range."
+    is_loopback_target = (
+        (ip_literal_obj is not None and (
+            ip_literal_obj.is_loopback
+            or (
+                isinstance(ip_literal_obj, ipaddress.IPv6Address)
+                and ip_literal_obj.ipv4_mapped is not None
+                and ip_literal_obj.ipv4_mapped.is_loopback
             )
-        return cleaned.rstrip("/")
+        ))
+        or (ip_literal_obj is None and _is_loopback_hostname(lowered_host))
+    )
 
-    # Hostname (not an IP literal)
-    is_loopback_host = (lowered_host == "localhost" or lowered_host.endswith(".localhost"))
-    if is_loopback_host:
-        if not allow_local:
-            raise ValueError(
-                "Localhost/loopback destinations are disabled by policy. Set ALLOW_LOCAL_CUSTOM_API=true in environment for local development."
-            )
-        return cleaned.rstrip("/")
+    if is_loopback_target:
+        pinned_ips = _resolve_and_pin_local_loopback(
+            hostname=lowered_host,
+            port=port,
+            ip_literal_obj=ip_literal_obj,
+            allow_local=allow_local,
+        )
+        return PinnedEndpoint(
+            normalized_url=normalized_url,
+            scheme=scheme,
+            hostname=lowered_host,
+            port=port,
+            pinned_ips=pinned_ips,
+            is_local_allowed=True,
+        )
 
-    if scheme != "https":
-        raise ValueError("Provider endpoints for remote destinations must use HTTPS.")
+    pinned_ips = _resolve_and_pin_remote_endpoint(
+        hostname=lowered_host,
+        port=port,
+        scheme=scheme,
+        ip_literal_obj=ip_literal_obj,
+    )
+    return PinnedEndpoint(
+        normalized_url=normalized_url,
+        scheme=scheme,
+        hostname=lowered_host,
+        port=port,
+        pinned_ips=pinned_ips,
+        is_local_allowed=False,
+    )
 
-    # DNS resolution check for non-loopback hostnames
-    try:
-        addr_info = socket.getaddrinfo(hostname, port or 443, proto=socket.IPPROTO_TCP)
-    except socket.gaierror as e:
-        raise ValueError(f"Could not resolve host '{hostname}': {e}")
-    except Exception as e:
-        raise ValueError(f"DNS resolution failed for '{hostname}': {e}")
 
-    if not addr_info:
-        raise ValueError(f"No IP addresses resolved for host '{hostname}'.")
+def validate_custom_api_url(url: str | None, allow_local: bool | None = None) -> str:
+    """
+    Validate and sanitize a Base URL (Custom API, Ollama, OpenAI) with strict SSRF protection.
+    Delegates to resolve_and_pin_endpoint() and returns the normalized URL string.
+    """
+    return resolve_and_pin_endpoint(url, allow_local=allow_local).normalized_url
 
-    for entry in addr_info:
-        ip_str = entry[4][0]
+
+def _connect_to_pinned_ips(
+    pinned_ips: tuple[str, ...],
+    port: int,
+    timeout,
+    source_address=None,
+    socket_options=None,
+) -> socket.socket:
+    """
+    Open a TCP socket directly to one of the pre-validated IP literals without calling
+    socket.getaddrinfo(), eliminating DNS rebinding TOCTOU between validation and connect.
+    """
+    if not pinned_ips:
+        raise OSError("No validated IP addresses available for connection.")
+
+    last_err: OSError | None = None
+    for ip_str in pinned_ips:
+        ip_obj = ipaddress.ip_address(ip_str)
+        family = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
+        sock = None
         try:
-            resolved_ip = ipaddress.ip_address(ip_str)
-        except ValueError:
-            continue
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            if socket_options:
+                for opt in socket_options:
+                    sock.setsockopt(*opt)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and timeout is not _URLLIB3_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect((ip_str, port))
+            return sock
+        except OSError as err:
+            last_err = err
+            if sock is not None:
+                sock.close()
 
-        if is_ip_private_or_restricted(resolved_ip):
-            raise ValueError(
-                f"Host '{hostname}' resolves to restricted IP address '{resolved_ip}'."
-            )
+    assert last_err is not None
+    raise last_err
 
-    return cleaned.rstrip("/")
+
+def _make_pinned_pool_classes(pinned: PinnedEndpoint):
+    """Build HTTP/HTTPS connection and pool classes bound to a specific PinnedEndpoint."""
+
+    class _PinnedHTTPConnection(HTTPConnection):
+        def _new_conn(self) -> socket.socket:
+            try:
+                return _connect_to_pinned_ips(
+                    pinned.pinned_ips,
+                    self.port,
+                    self.timeout,
+                    source_address=self.source_address,
+                    socket_options=self.socket_options,
+                )
+            except socket.timeout as e:
+                raise ConnectTimeoutError(
+                    self,
+                    f"Connection to {self.host} timed out. (connect timeout={self.timeout})",
+                ) from e
+            except OSError as e:
+                raise NewConnectionError(
+                    self,
+                    f"Failed to establish a new connection: {e}",
+                ) from e
+
+    class _PinnedHTTPSConnection(HTTPSConnection):
+        def _new_conn(self) -> socket.socket:
+            try:
+                return _connect_to_pinned_ips(
+                    pinned.pinned_ips,
+                    self.port,
+                    self.timeout,
+                    source_address=self.source_address,
+                    socket_options=self.socket_options,
+                )
+            except socket.timeout as e:
+                raise ConnectTimeoutError(
+                    self,
+                    f"Connection to {self.host} timed out. (connect timeout={self.timeout})",
+                ) from e
+            except OSError as e:
+                raise NewConnectionError(
+                    self,
+                    f"Failed to establish a new connection: {e}",
+                ) from e
+
+    class _PinnedHTTPConnectionPool(HTTPConnectionPool):
+        ConnectionCls = _PinnedHTTPConnection
+
+    class _PinnedHTTPSConnectionPool(HTTPSConnectionPool):
+        ConnectionCls = _PinnedHTTPSConnection
+
+    return _PinnedHTTPConnectionPool, _PinnedHTTPSConnectionPool
+
+
+class _PinnedDNSHTTPAdapter(HTTPAdapter):
+    """
+    Requests HTTPAdapter that forces TCP connections to pre-validated IP addresses
+    while keeping the original hostname for the HTTP Host header, TLS SNI, and OpenSSL
+    certificate hostname verification.
+    """
+
+    def __init__(self, pinned: PinnedEndpoint, **kwargs):
+        self._pinned = pinned
+        kwargs["max_retries"] = 0
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        self._pool_connections = connections
+        self._pool_maxsize = maxsize
+        self._pool_block = block
+        http_pool_cls, https_pool_cls = _make_pinned_pool_classes(self._pinned)
+        pm = PoolManager(
+            num_pools=connections,
+            maxsize=maxsize,
+            block=block,
+            **pool_kwargs,
+        )
+        # Strictly restrict the PoolManager to the validated scheme and pinned pool class.
+        if self._pinned.scheme == "https":
+            pm.pool_classes_by_scheme = {"https": https_pool_cls}
+        else:
+            pm.pool_classes_by_scheme = {"http": http_pool_cls}
+        self.poolmanager = pm
+
+    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+        if verify is not True and not isinstance(verify, str):
+            raise ValueError("TLS certificate verification cannot be disabled for AI provider endpoints.")
+        if proxies:
+            raise ValueError("Proxies are not permitted for DNS-pinned AI provider endpoints.")
+
+        parsed = urllib.parse.urlsplit(request.url)
+        req_scheme = parsed.scheme.lower()
+        req_host = (parsed.hostname or "").lower().strip("[]").rstrip(".")
+        req_port = parsed.port if parsed.port is not None else (443 if req_scheme == "https" else 80)
+        expected_host = self._pinned.hostname.lower().strip("[]").rstrip(".")
+
+        if (
+            req_scheme != self._pinned.scheme
+            or req_host != expected_host
+            or req_port != self._pinned.port
+        ):
+            raise ValueError("Outbound request target does not match the validated pinned endpoint.")
+
+        return super().send(
+            request,
+            stream=stream,
+            timeout=timeout,
+            verify=verify,
+            cert=cert,
+            proxies=None,
+        )
+
+
+class _NoRedirectSession(requests.Session):
+    """Session subclass that allows inspecting 3xx responses when allow_redirects=False
+    while strictly forbidding actually following any HTTP redirect."""
+
+    def resolve_redirects(self, resp, req, *args, yield_requests=False, **kwargs):
+        if yield_requests:
+            # Allow requests.Session.send() to populate resp._next without sending it.
+            yield from ()
+            return
+        raise requests.exceptions.TooManyRedirects(
+            "Redirects are not permitted for AI provider endpoints.",
+            response=resp,
+        )
+
+
+def _create_pinned_session(pinned: PinnedEndpoint) -> requests.Session:
+    """Create an isolated requests.Session pinned to a single validated endpoint."""
+    session = _NoRedirectSession()
+    session.trust_env = False
+    session.verify = True
+    adapter = _PinnedDNSHTTPAdapter(pinned)
+    session.mount(f"{pinned.scheme}://", adapter)
+    return session
+
+
+def _pinned_request(
+    method: str,
+    pinned: PinnedEndpoint,
+    path: str,
+    **kwargs,
+) -> requests.Response:
+    """
+    Perform an HTTP/HTTPS request strictly pinned to `pinned.pinned_ips`.
+    Enforces allow_redirects=False, verify=True, and trust_env=False.
+    """
+    kwargs["allow_redirects"] = False
+    kwargs["verify"] = True
+    url = f"{pinned.normalized_url}{path}"
+    with _create_pinned_session(pinned) as session:
+        return session.request(method, url, **kwargs)
 
 
 def scrub_secrets(text: str, secret: str | None = None) -> str:
@@ -413,6 +901,13 @@ def scrub_secrets(text: str, secret: str | None = None) -> str:
     sanitized = re.sub(
         r"(?i)\bBearer\s+[A-Za-z0-9_\-\.]{6,}",
         "Bearer [REDACTED]",
+        sanitized
+    )
+
+    # Redact X-Session-ID headers
+    sanitized = re.sub(
+        r"(?i)(x-session-id\s*[:=]\s*['\"]?)[^\s\"',]+",
+        r"\1[REDACTED]",
         sanitized
     )
 
@@ -501,8 +996,8 @@ def set_session_config(
                 base_url_clean = base_url_clean or DEFAULT_OPENAI_URL
                 model_clean = model_clean or DEFAULT_OPENAI_MODEL
 
-            # Validate base_url for cloud/custom OpenAI endpoints
-            base_url_clean = validate_custom_api_url(base_url_clean)
+            # Named cloud providers must NEVER use the local loopback exception
+            base_url_clean = validate_custom_api_url(base_url_clean, allow_local=False)
         else:
             # Default: Ollama
             provider_clean = "ollama"
@@ -532,11 +1027,12 @@ def set_session_config(
         }
 
 
-def get_session_config(session_id: str | None, max_age_seconds: int = 3600) -> dict:
+def get_session_config(session_id: str | None, max_age_seconds: int | None = None) -> dict:
     """
     Retrieve active configuration for a session or return safe default.
     Thread-safe, lazy-purges expired sessions, and returns a deep copy.
     """
+    effective_max_age = get_session_ttl() if max_age_seconds is None else max_age_seconds
     with _SESSION_LOCK:
         if session_id:
             try:
@@ -548,15 +1044,17 @@ def get_session_config(session_id: str | None, max_age_seconds: int = 3600) -> d
                 session = _USER_SESSIONS[valid_id]
                 now = time.time()
                 # Check expiration immediately on access
-                if now - session.get("last_active", now) > max_age_seconds:
+                if now - session.get("last_active", now) > effective_max_age:
                     del _USER_SESSIONS[valid_id]
                     _ISSUED_SESSIONS.pop(valid_id, None)
                 else:
                     session["last_active"] = now
                     if valid_id in _ISSUED_SESSIONS:
                         _ISSUED_SESSIONS[valid_id]["last_active"] = now
+                    cleanup_expired_sessions()
                     return copy.deepcopy(session)
 
+        cleanup_expired_sessions()
         # Fallback to default local Ollama
         return {
             "provider": DEFAULT_PROVIDER,
@@ -571,6 +1069,7 @@ def get_session_config(session_id: str | None, max_age_seconds: int = 3600) -> d
 def clear_session_config(session_id: str) -> bool:
     """Wipe credentials and configuration for a session immediately and invalidate session."""
     with _SESSION_LOCK:
+        cleanup_expired_sessions()
         try:
             valid_id = validate_session_id(session_id)
         except ValueError:
@@ -581,25 +1080,32 @@ def clear_session_config(session_id: str) -> bool:
         return cleared_user or cleared_issued
 
 
-def cleanup_expired_sessions(max_age_seconds: int = 3600) -> int:
-    """Purge sessions inactive for longer than max_age_seconds. Thread-safe."""
+def cleanup_expired_sessions(max_age_seconds: int | None = None) -> int:
+    """Purge sessions inactive for longer than their TTL or max_age_seconds. Thread-safe."""
+    effective_max_age = get_session_ttl() if max_age_seconds is None else max_age_seconds
     with _SESSION_LOCK:
         now = time.time()
+        purged_ids: set[str] = set()
+
         expired_user = [
             s_id for s_id, s in list(_USER_SESSIONS.items())
-            if now - s.get("last_active", now) > max_age_seconds
+            if now - s.get("last_active", now) > effective_max_age
         ]
         for s_id in expired_user:
             _USER_SESSIONS.pop(s_id, None)
+            _ISSUED_SESSIONS.pop(s_id, None)
+            purged_ids.add(s_id)
 
         expired_issued = [
             s_id for s_id, s in list(_ISSUED_SESSIONS.items())
-            if now - s.get("last_active", now) > s.get("ttl", max_age_seconds)
+            if now - s.get("last_active", now) > s.get("ttl", effective_max_age)
         ]
         for s_id in expired_issued:
             _ISSUED_SESSIONS.pop(s_id, None)
+            _USER_SESSIONS.pop(s_id, None)
+            purged_ids.add(s_id)
 
-        return len(expired_user) + len(expired_issued)
+        return len(purged_ids)
 
 
 def clear_all_sessions() -> int:
@@ -612,6 +1118,11 @@ def clear_all_sessions() -> int:
         return count
 
 
+def _sanitize_provider_error(message: str, secret: str | None = None) -> str:
+    """Scrub secrets and ensure safe client-facing provider error text."""
+    return scrub_secrets(str(message), secret=secret)
+
+
 def verify_provider_connection(
     provider: str,
     api_key: str | None = None,
@@ -619,9 +1130,10 @@ def verify_provider_connection(
     base_url: str | None = None
 ) -> dict:
     """
-    Test connection to selected AI provider without exposing keys in error messages.
-    Enforces SSRF validation, disallows redirects, and sets connect/read timeouts.
-    Never returns raw upstream response bodies (res.text).
+    Test connection to selected AI provider without exposing keys, internal IPs,
+    DNS details, filesystem paths, or raw provider URLs in error messages.
+    Enforces SSRF validation, DNS pinning, disallows redirects, and sets connect/read timeouts.
+    Never returns raw upstream response bodies (res.text) or exception strings.
     """
     prov = (provider or "ollama").strip().lower()
     key = api_key.strip() if api_key else None
@@ -634,23 +1146,24 @@ def verify_provider_connection(
                 "detail": "Model name is required for Custom API."
             }
         try:
-            url = validate_custom_api_url(base_url)
+            pinned = resolve_and_pin_endpoint(base_url)
         except ValueError as e:
             return {
                 "success": False,
-                "detail": str(e)
+                "detail": _sanitize_provider_error(e, key)
             }
 
         headers = {"Content-Type": "application/json"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
 
-        # 1. Try GET /models first
+        # 1. Try GET /models first using pinned IP
         try:
-            res = requests.get(
-                f"{url}/models",
+            res = _pinned_request(
+                "GET",
+                pinned,
+                "/models",
                 headers=headers,
-                allow_redirects=False,
                 timeout=(5, 10)
             )
             if 300 <= res.status_code < 400 or getattr(res, "is_redirect", False):
@@ -661,7 +1174,7 @@ def verify_provider_connection(
             if res.status_code == 200:
                 return {
                     "success": True,
-                    "message": f"Successfully connected to Custom API at {url} (model: {target_model})."
+                    "message": "Successfully connected to Custom API provider."
                 }
             elif res.status_code == 401:
                 return {
@@ -670,16 +1183,18 @@ def verify_provider_connection(
                 }
             elif res.status_code == 404:
                 # Many custom OpenAI-compatible proxies omit /models. Fallback probe /chat/completions
+                # reusing the same validated pinned endpoint (no second DNS resolution).
                 try:
-                    chat_res = requests.post(
-                        f"{url}/chat/completions",
+                    chat_res = _pinned_request(
+                        "POST",
+                        pinned,
+                        "/chat/completions",
                         json={
                             "model": target_model,
                             "messages": [{"role": "user", "content": "ping"}],
                             "max_tokens": 1
                         },
                         headers=headers,
-                        allow_redirects=False,
                         timeout=(5, 10)
                     )
                     if 300 <= chat_res.status_code < 400 or getattr(chat_res, "is_redirect", False):
@@ -690,7 +1205,7 @@ def verify_provider_connection(
                     if chat_res.status_code in [200, 400]:
                         return {
                             "success": True,
-                            "message": f"Successfully connected to Custom API at {url} (model: {target_model})."
+                            "message": "Successfully connected to Custom API provider."
                         }
                     elif chat_res.status_code == 401:
                         return {
@@ -705,12 +1220,12 @@ def verify_provider_connection(
                 except requests.exceptions.Timeout:
                     return {
                         "success": False,
-                        "detail": f"Connection timed out while reaching Custom API endpoint at {url}."
+                        "detail": "Connection timed out while reaching Custom API endpoint."
                     }
-                except requests.exceptions.RequestException as e:
+                except requests.exceptions.RequestException:
                     return {
                         "success": False,
-                        "detail": f"Models endpoint not found at {url} and probe failed: {scrub_secrets(str(e), key)}"
+                        "detail": "Models endpoint not found and chat probe failed for Custom API."
                     }
             else:
                 return {
@@ -720,12 +1235,12 @@ def verify_provider_connection(
         except requests.exceptions.Timeout:
             return {
                 "success": False,
-                "detail": f"Connection timed out while reaching Custom API at {url}."
+                "detail": "Connection timed out while reaching Custom API endpoint."
             }
-        except requests.exceptions.RequestException as e:
+        except requests.exceptions.RequestException:
             return {
                 "success": False,
-                "detail": f"Could not reach Custom API at {url}: {scrub_secrets(str(e), key)}"
+                "detail": "Could not reach Custom API endpoint."
             }
 
     elif prov in ["openai", "openai_compatible", "groq", "openrouter"]:
@@ -746,24 +1261,31 @@ def verify_provider_connection(
             target_model = target_model or DEFAULT_OPENAI_MODEL
 
         try:
-            url = validate_custom_api_url(raw_url)
+            # Named cloud providers must NEVER use the local loopback exception
+            pinned = resolve_and_pin_endpoint(raw_url, allow_local=False)
         except ValueError as e:
             return {
                 "success": False,
-                "detail": str(e)
+                "detail": _sanitize_provider_error(e, key)
             }
 
-        test_endpoint = f"{url}/models"
         headers = {
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json"
         }
 
+        provider_labels = {
+            "groq": "Groq",
+            "openrouter": "OpenRouter",
+        }
+        provider_label = provider_labels.get(prov, "OpenAI-compatible")
+
         try:
-            res = requests.get(
-                test_endpoint,
+            res = _pinned_request(
+                "GET",
+                pinned,
+                "/models",
                 headers=headers,
-                allow_redirects=False,
                 timeout=(5, 10)
             )
             if 300 <= res.status_code < 400 or getattr(res, "is_redirect", False):
@@ -774,7 +1296,7 @@ def verify_provider_connection(
             if res.status_code == 200:
                 return {
                     "success": True,
-                    "message": f"Successfully connected and authenticated with {prov} at {url} (target model: {target_model})."
+                    "message": f"Successfully connected to {provider_label} provider."
                 }
             elif res.status_code == 401:
                 return {
@@ -784,7 +1306,7 @@ def verify_provider_connection(
             elif res.status_code == 404:
                 return {
                     "success": False,
-                    "detail": f"Models endpoint not found at {url}. Please verify the Base URL."
+                    "detail": "Models endpoint not found. Please verify the Base URL."
                 }
             else:
                 return {
@@ -794,30 +1316,29 @@ def verify_provider_connection(
         except requests.exceptions.Timeout:
             return {
                 "success": False,
-                "detail": f"Connection timed out while reaching provider endpoint at {url}."
+                "detail": "Connection timed out while reaching provider endpoint."
             }
-        except requests.exceptions.RequestException as e:
+        except requests.exceptions.RequestException:
             return {
                 "success": False,
-                "detail": f"Connection error: {scrub_secrets(str(e), key)}"
+                "detail": "Connection error while reaching AI provider endpoint."
             }
 
     else:
-        # Ollama check with strict Base URL SSRF validation, timeouts, and redirect protection
+        # Ollama check with strict Base URL SSRF validation, DNS pinning, timeouts, and redirect protection
         raw_url = (base_url.strip() if base_url else DEFAULT_OLLAMA_URL).rstrip("/")
         try:
-            url = validate_custom_api_url(raw_url)
+            pinned = resolve_and_pin_endpoint(raw_url)
         except ValueError as e:
             return {
                 "success": False,
-                "detail": str(e)
+                "detail": _sanitize_provider_error(e, key)
             }
 
         target_model = target_model or DEFAULT_OLLAMA_MODEL
-        tags_endpoint = f"{url}/api/tags"
 
         try:
-            res = requests.get(tags_endpoint, timeout=(5, 10), allow_redirects=False)
+            res = _pinned_request("GET", pinned, "/api/tags", timeout=(5, 10))
             if 300 <= res.status_code < 400 or getattr(res, "is_redirect", False):
                 return {
                     "success": False,
@@ -826,22 +1347,21 @@ def verify_provider_connection(
             if res.status_code == 200:
                 return {
                     "success": True,
-                    "message": f"Successfully connected to Ollama at {url} (model: {target_model})."
+                    "message": "Successfully connected to Ollama."
                 }
             return {
                 "success": False,
-                "detail": f"Ollama service at {url} returned HTTP status {res.status_code}."
+                "detail": f"Ollama service returned HTTP status {res.status_code}."
             }
         except requests.exceptions.Timeout:
             return {
                 "success": False,
-                "detail": f"Connection timed out while reaching Ollama endpoint at {url}."
+                "detail": "Connection timed out while reaching Ollama endpoint."
             }
-        except requests.exceptions.RequestException as e:
-            safe_detail = scrub_secrets(str(e))
+        except requests.exceptions.RequestException:
             return {
                 "success": False,
-                "detail": f"Could not reach Ollama at {url}: {safe_detail}"
+                "detail": "Could not reach Ollama endpoint."
             }
 
 
@@ -859,25 +1379,26 @@ def chat_completion(
     SSRF validation, redirect protection, and secret scrubbing applied.
     """
     cfg = session_config or get_session_config(None)
-    provider = cfg.get("provider", "ollama")
+    provider = (cfg.get("provider") or "ollama").strip().lower()
     model = cfg.get("model", DEFAULT_OLLAMA_MODEL)
     base_url = cfg.get("base_url", DEFAULT_OLLAMA_URL).rstrip("/")
     api_key = cfg.get("api_key")
 
     # 1. OpenAI-Compatible Execution (OpenAI, Groq, OpenRouter, Custom API)
     if provider in ["openai", "openai_compatible", "groq", "openrouter", "custom", "custom_api"]:
-        if provider not in ["custom", "custom_api"] and not api_key:
+        is_custom = provider in ["custom", "custom_api"]
+        if not is_custom and not api_key:
             raise ValueError(
                 "No API key provided. Please configure your personal API key in Settings -> AI Provider."
             )
 
-        # Validate base_url for Custom API or OpenAI-compatible endpoint
+        # Named cloud providers must NEVER use the local loopback exception;
+        # Custom API honors ALLOW_LOCAL_CUSTOM_API explicitly.
         try:
-            validated_base_url = validate_custom_api_url(base_url)
+            pinned = resolve_and_pin_endpoint(base_url, allow_local=None if is_custom else False)
         except ValueError as e:
             raise ValueError(f"Invalid API Base URL: {e}")
 
-        endpoint = f"{validated_base_url}/chat/completions"
         headers = {
             "Content-Type": "application/json"
         }
@@ -897,11 +1418,12 @@ def chat_completion(
             payload["response_format"] = {"type": "json_object"}
 
         try:
-            response = requests.post(
-                endpoint,
+            response = _pinned_request(
+                "POST",
+                pinned,
+                "/chat/completions",
                 json=payload,
                 headers=headers,
-                allow_redirects=False,
                 timeout=(5, timeout)
             )
             if 300 <= response.status_code < 400 or getattr(response, "is_redirect", False):
@@ -913,7 +1435,7 @@ def chat_completion(
                 )
             if response.status_code == 404:
                 raise RuntimeError(
-                    f"Model '{model}' or endpoint '{endpoint}' not found. Please verify model name and Base URL."
+                    f"Model '{model}' or provider endpoint was not found. Please verify model name and Base URL."
                 )
             response.raise_for_status()
 
@@ -966,18 +1488,25 @@ def chat_completion(
                 "tool_calls": norm_tools
             }
 
-        except requests.exceptions.RequestException as e:
-            safe_error = scrub_secrets(str(e), api_key)
-            raise RuntimeError(f"Could not communicate with AI provider ({provider}): {safe_error}")
+        except requests.exceptions.Timeout:
+            raise RuntimeError(f"Connection timed out while communicating with AI provider ({provider}).")
+
+        except requests.exceptions.HTTPError as e:
+            status_code = getattr(getattr(e, "response", None), "status_code", None)
+            if status_code:
+                raise RuntimeError(f"AI provider ({provider}) returned HTTP status {status_code}.")
+            raise RuntimeError(f"Could not communicate with AI provider ({provider}).")
+
+        except requests.exceptions.RequestException:
+            raise RuntimeError(f"Could not communicate with AI provider ({provider}).")
 
     # 2. Local Ollama Execution
     else:
         try:
-            validated_base_url = validate_custom_api_url(base_url)
+            pinned = resolve_and_pin_endpoint(base_url)
         except ValueError as e:
             raise RuntimeError(f"Invalid Ollama Base URL: {e}")
 
-        endpoint = f"{validated_base_url}/api/chat"
         payload = {
             "model": model,
             "messages": messages,
@@ -994,10 +1523,11 @@ def chat_completion(
             payload["format"] = "json"
 
         try:
-            response = requests.post(
-                endpoint,
+            response = _pinned_request(
+                "POST",
+                pinned,
+                "/api/chat",
                 json=payload,
-                allow_redirects=False,
                 timeout=(5, timeout)
             )
             if 300 <= response.status_code < 400 or getattr(response, "is_redirect", False):
@@ -1019,6 +1549,14 @@ def chat_completion(
 
             return msg
 
-        except requests.exceptions.RequestException as e:
-            safe_error = scrub_secrets(str(e))
-            raise RuntimeError(f"Could not communicate with Ollama at {endpoint}: {safe_error}")
+        except requests.exceptions.Timeout:
+            raise RuntimeError("Connection timed out while communicating with Ollama.")
+
+        except requests.exceptions.HTTPError as e:
+            status_code = getattr(getattr(e, "response", None), "status_code", None)
+            if status_code:
+                raise RuntimeError(f"Ollama returned HTTP status {status_code}.")
+            raise RuntimeError("Could not communicate with Ollama.")
+
+        except requests.exceptions.RequestException:
+            raise RuntimeError("Could not communicate with Ollama.")

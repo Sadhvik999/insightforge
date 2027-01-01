@@ -1,7 +1,7 @@
 
 import json
 import requests
-from app.llm_client import chat_completion
+from app.llm_client import chat_completion, scrub_secrets
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 MODEL_NAME = "qwen2.5:1.5b"
@@ -171,6 +171,93 @@ def generate_aggregate_response(arguments, results, question=None):
     }
 
 
+def generate_percentage_response(arguments, results, question=None):
+    """
+    Generate mathematically reliable percentage-share explanations in Python
+    for calculate_percentage tool outputs.
+    """
+    if not isinstance(results, list) or not results:
+        return {
+            "summary": "No percentage results were available.",
+            "key_findings": []
+        }
+
+    group_column = arguments.get("group_column")
+    target_column = arguments.get("target_column")
+    operation = arguments.get("operation") or "sum"
+    op_label = "total" if operation == "sum" else "count"
+
+    def fmt_num(value):
+        if isinstance(value, (int, float)):
+            return f"{value:,.2f}"
+        return str(value)
+
+    def fmt_pct(value):
+        if isinstance(value, (int, float)):
+            return f"{value:.2f}%"
+        return str(value)
+
+    # Single group returned (explicit group_value match or single-group dataset)
+    if len(results) == 1:
+        row = results[0]
+        group_name = row.get(group_column)
+        val = row.get("value")
+        total = row.get("overall_total")
+        pct = row.get("percentage")
+        summary = (
+            f"{group_name} accounts for {fmt_pct(pct)} of the {op_label} "
+            f"{target_column} ({fmt_num(val)} of {fmt_num(total)})."
+        )
+        key_findings = [
+            f"{group_name} {op_label} of {target_column}: {fmt_num(val)}.",
+            f"Overall {op_label} of {target_column}: {fmt_num(total)}.",
+            f"Percentage share: ({fmt_num(val)} / {fmt_num(total)}) × 100 = {fmt_pct(pct)}."
+        ]
+        return {
+            "summary": summary,
+            "key_findings": key_findings
+        }
+
+    # Multiple groups returned: highlight group referenced in question if matched,
+    # otherwise highlight the highest-share group.
+    sorted_results = sorted(
+        results,
+        key=lambda item: item.get("percentage", 0) or 0,
+        reverse=True
+    )
+    question_lower = (question or "").lower()
+    selected = next(
+        (
+            item for item in sorted_results
+            if item.get(group_column) is not None
+            and str(item.get(group_column)).strip().lower() in question_lower
+        ),
+        sorted_results[0]
+    )
+
+    sel_name = selected.get(group_column)
+    sel_val = selected.get("value")
+    sel_total = selected.get("overall_total")
+    sel_pct = selected.get("percentage")
+
+    summary = (
+        f"{sel_name} accounts for {fmt_pct(sel_pct)} of the {op_label} "
+        f"{target_column} ({fmt_num(sel_val)} of {fmt_num(sel_total)})."
+    )
+    key_findings = [
+        (
+            f"{item.get(group_column)} accounts for {fmt_pct(item.get('percentage'))} "
+            f"of {op_label} {target_column} ({fmt_num(item.get('value'))} of "
+            f"{fmt_num(item.get('overall_total'))})."
+        )
+        for item in sorted_results[:4]
+    ]
+    return {
+        "summary": summary,
+        "key_findings": key_findings
+    }
+
+
 def _generate_llm_response(question, evidence, **kwargs):
     """
     Ask the configured AI model to explain supplied evidence.
@@ -254,8 +341,9 @@ def _generate_llm_response(question, evidence, **kwargs):
         }
 
     except Exception as e:
+        secret = session_config.get("api_key") if isinstance(session_config, dict) else None
         raise RuntimeError(
-            f"Could not generate AI explanation: {e}"
+            f"Could not generate AI explanation: {scrub_secrets(str(e), secret)}"
         )
 
 
@@ -272,6 +360,13 @@ def generate_analysis_response(
 
     if selected_tool == "aggregate_data":
         return generate_aggregate_response(
+            arguments,
+            results,
+            question
+        )
+
+    if selected_tool == "calculate_percentage":
+        return generate_percentage_response(
             arguments,
             results,
             question
@@ -321,7 +416,7 @@ def generate_multi_analysis_response(
     evidence = []
     deterministic_findings = []
     aggregation_summaries = []
-    aggregation_count = 0
+    deterministic_count = 0
 
     for item in tool_results:
         tool_name = item.get("tool")
@@ -329,7 +424,7 @@ def generate_multi_analysis_response(
         results = item.get("results")
 
         if tool_name == "aggregate_data":
-            aggregation_count += 1
+            deterministic_count += 1
 
             aggregation_response = generate_aggregate_response(
                 arguments,
@@ -351,6 +446,29 @@ def generate_multi_analysis_response(
                 "python_generated_findings": aggregation_response
             })
 
+        elif tool_name == "calculate_percentage":
+            deterministic_count += 1
+
+            percentage_response = generate_percentage_response(
+                arguments,
+                results,
+                question
+            )
+
+            aggregation_summaries.append(
+                percentage_response["summary"]
+            )
+
+            deterministic_findings.extend(
+                percentage_response["key_findings"]
+            )
+
+            evidence.append({
+                "tool": tool_name,
+                "arguments": arguments,
+                "python_generated_findings": percentage_response
+            })
+
         elif tool_name == "visualize_data":
             evidence.append({
                 "tool": tool_name,
@@ -368,8 +486,8 @@ def generate_multi_analysis_response(
                 "results": results
             })
 
-    # If every tool performed aggregation, use Python only.
-    if aggregation_count == len(tool_results):
+    # If every tool performed deterministic calculation, use Python only.
+    if deterministic_count == len(tool_results):
         return {
             "summary": " ".join(aggregation_summaries),
             "key_findings": deterministic_findings
